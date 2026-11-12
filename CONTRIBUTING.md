@@ -23,6 +23,12 @@ To try UI changes without touching the copy you normally run, point a second ins
   send, stream, resume, stop and permission flow is covered without any subscription. If you change how an agent is
   invoked, update the fake and the assertions together.
 - `tools/smoke_wheel.py` installs the built wheel into a clean virtualenv and runs it (CI does this on every OS).
+- `tools/iphone_check.py` (dev-only) verifies iPhone 15 Pro Max rendering and safe areas using Playwright WebKit:
+  ```powershell
+  uv pip install ".[dev-ui]"
+  playwright install webkit
+  python tools/iphone_check.py
+  ```
 - CI runs on Linux, Windows and macOS; real agents are only exercised by hand.
 
 Running the app for real needs an agent CLI (`claude` and/or `agy`) logged in on your machine. The tests do not.
