@@ -1726,20 +1726,27 @@ async function openChat(id, approvalReq) {
     try { state.quick[chat.project] = await getJSON('/projects/' + encodeURIComponent(chat.project) + '/commands'); }
     catch { state.quick[chat.project] = []; }
   }
-  buildPane(chat);
-  cur = createChatView(chat, { msgs: $('#msgs'), thread: $('#thread'), jump: $('#jump'), send: $('#send'), sr: $('#sr') });
-  cur.pending = [];       // attachments waiting to be sent
-  cur.uploading = 0;
-  state.openTools = new Set();
-  state.expandedApprovals = new Set();
-  cur.renderThread();
-  if (approvalReq) {
-    scrollToApproval(approvalReq);
-  } else {
-    cur.scrollToEnd(true);
+  try {
+    buildPane(chat);
+    cur = createChatView(chat, { msgs: $('#msgs'), thread: $('#thread'), jump: $('#jump'), send: $('#send'), sr: $('#sr') });
+    cur.pending = [];       // attachments waiting to be sent
+    cur.uploading = 0;
+    state.openTools = new Set();
+    state.expandedApprovals = new Set();
+    cur.renderThread();
+    if (approvalReq) {
+      scrollToApproval(approvalReq);
+    } else {
+      cur.scrollToEnd(true);
+    }
+    renderList();
+    if (chat.running) cur.attach();
+  } catch (e) {
+    teardownChat();
+    showEmptyPane();
+    renderList();
+    return handleErr(e);
   }
-  renderList();
-  if (chat.running) cur.attach();
 }
 
 function scrollToApproval(reqId) {
@@ -1757,7 +1764,7 @@ function scrollToApproval(reqId) {
 function buildPane(chat) {
   const disabledAgents = (state.info && state.info.disabled_agents) || [];
   const isDisabled = disabledAgents.includes(chat.provider);
-  const enterToSend = state.enterToSend || store.get('ag_enter_to_send') === '1';
+  const enterToSend = state.enterToSend || LS.get('ag_enter_to_send') === '1';
   const composerHtml = isDisabled
     ? `<div class="composer-in"><p class="disabled-msg">${esc(providerLabel(chat.provider))} is turned off in config.json</p></div>`
     : `<div class="composer-in">
@@ -4289,7 +4296,7 @@ async function openFiles(initialPath) {
       const clearRecentBtn = $('#btn-clear-recent', body);
       if (clearRecentBtn) {
         clearRecentBtn.onclick = () => {
-          LS.remove('ag_recent_files');
+          LS.del('ag_recent_files');
           renderList();
         };
       }
