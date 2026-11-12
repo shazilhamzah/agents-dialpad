@@ -2593,6 +2593,10 @@ async function openPdfReader(project, path, meta) {
 
   body.appendChild(toolbar);
 
+  zoomOutBtn.onclick = () => applyZoom(currentZoom / 1.25);
+  zoomInBtn.onclick = () => applyZoom(currentZoom * 1.25);
+  fitBtn.onclick = () => applyZoom(1.0);
+
   // Password Prompt Sheet
   let pwdDlg = null;
   function handlePassword(callback, reason) {
@@ -2967,9 +2971,168 @@ async function openPdfReader(project, path, meta) {
     }, 100);
   }
 
+  let renderDebounceTimer = null;
+  function applyZoom(newZoom, anchorPoint) {
+    const targetZoom = Math.min(5.0, Math.max(0.5, newZoom));
+    if (Math.abs(targetZoom - currentZoom) < 0.01) return;
+
+    const oldZoom = currentZoom;
+    const ratio = targetZoom / oldZoom;
+    currentZoom = targetZoom;
+
+    const rect = scrollContainer.getBoundingClientRect();
+    const anchor = anchorPoint || { x: rect.width / 2, y: rect.height / 2 };
+
+    const docX = scrollContainer.scrollLeft + anchor.x;
+    const docY = scrollContainer.scrollTop + anchor.y;
+
+    for (let p = 1; p <= numPages; p++) {
+      const w = pageWrappers[p - 1];
+      const aspect = pageDimensions.has(p)
+        ? pageDimensions.get(p).height / pageDimensions.get(p).width
+        : defaultAspectRatio;
+      const newW = Math.round(fitWidth * currentZoom);
+      const newH = Math.round(newW * aspect);
+      w.style.width = newW + 'px';
+      w.style.height = newH + 'px';
+    }
+
+    const newDocX = docX * ratio;
+    const newDocY = docY * ratio;
+    scrollContainer.scrollLeft = Math.max(0, newDocX - anchor.x);
+    scrollContainer.scrollTop = Math.max(0, newDocY - anchor.y);
+
+    if (currentZoom > 1.01) {
+      scrollContainer.style.overflowX = 'auto';
+    } else {
+      scrollContainer.style.overflowX = 'hidden';
+      scrollContainer.scrollLeft = 0;
+    }
+
+    clearTimeout(renderDebounceTimer);
+    renderDebounceTimer = setTimeout(() => {
+      if (!dlg.open) return;
+      if (activeRenderTask) {
+        try { activeRenderTask.cancel(); } catch {}
+        activeRenderTask = null;
+      }
+      renderedCanvases.forEach((item) => {
+        if (item.canvas) {
+          item.canvas.width = 0;
+          item.canvas.height = 0;
+          item.canvas.remove();
+        }
+      });
+      renderedCanvases.clear();
+      renderQueue = [];
+
+      if (typeof PdfUtil !== 'undefined') {
+        const win = PdfUtil.getRenderWindow(currentPage, numPages, 2, 4);
+        queuePages(win.renderPages);
+      } else {
+        queuePages([currentPage]);
+      }
+    }, 150);
+  }
+
+  // Pinch zoom and double-tap gestures on scroll container
+  const pointers = new Map();
+  let startPinchDist = 0;
+  let startPinchZoom = 1;
+  let pinchMid = { x: 0, y: 0 };
+  let isPinching = false;
+  let lastTapTime = 0;
+  let lastTapPos = { x: 0, y: 0 };
+
+  const preventGestures = (e) => e.preventDefault();
+  scrollContainer.addEventListener('gesturestart', preventGestures);
+  scrollContainer.addEventListener('gesturechange', preventGestures);
+  scrollContainer.addEventListener('gestureend', preventGestures);
+  dlg.addEventListener('gesturestart', preventGestures);
+
+  scrollContainer.addEventListener('pointerdown', (e) => {
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (pointers.size === 1) {
+      const now = performance.now();
+      const distFromLast = Math.hypot(e.clientX - lastTapPos.x, e.clientY - lastTapPos.y);
+      if (now - lastTapTime < 300 && distFromLast < 35) {
+        const rect = scrollContainer.getBoundingClientRect();
+        const tapPt = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+        const targetZ = Math.abs(currentZoom - 1.0) < 0.15 ? 2.5 : 1.0;
+        applyZoom(targetZ, tapPt);
+        lastTapTime = 0;
+        return;
+      }
+      lastTapTime = now;
+      lastTapPos = { x: e.clientX, y: e.clientY };
+    } else if (pointers.size === 2) {
+      const pts = [...pointers.values()];
+      startPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      startPinchZoom = currentZoom;
+      const rect = scrollContainer.getBoundingClientRect();
+      pinchMid = {
+        x: ((pts[0].x + pts[1].x) / 2) - rect.left,
+        y: ((pts[0].y + pts[1].y) / 2) - rect.top,
+      };
+      isPinching = true;
+      pagesContainer.style.transformOrigin = `${pinchMid.x + scrollContainer.scrollLeft}px ${pinchMid.y + scrollContainer.scrollTop}px`;
+    }
+  });
+
+  let lastPinchFactor = 1;
+
+  scrollContainer.addEventListener('pointermove', (e) => {
+    if (!pointers.has(e.pointerId)) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (isPinching && pointers.size === 2) {
+      const pts = [...pointers.values()];
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      if (startPinchDist > 0) {
+        lastPinchFactor = dist / startPinchDist;
+        pagesContainer.style.transform = `scale(${lastPinchFactor})`;
+      }
+    }
+  });
+
+  const onPointerEnd = (e) => {
+    pointers.delete(e.pointerId);
+    if (isPinching && pointers.size < 2) {
+      isPinching = false;
+      pagesContainer.style.transform = 'none';
+      if (startPinchDist > 0) {
+        applyZoom(startPinchZoom * (lastPinchFactor || 1), pinchMid);
+      }
+      startPinchDist = 0;
+      lastPinchFactor = 1;
+    }
+  };
+
+  scrollContainer.addEventListener('pointerup', onPointerEnd);
+  scrollContainer.addEventListener('pointercancel', onPointerEnd);
+
+  function onKeyDown(e) {
+    if (!dlg.open) return;
+    if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
+    if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      applyZoom(currentZoom * 1.25);
+    } else if (e.key === '-' || e.key === '_') {
+      e.preventDefault();
+      applyZoom(currentZoom / 1.25);
+    } else if (e.key === '0') {
+      e.preventDefault();
+      applyZoom(1.0);
+    }
+  }
+
+  window.addEventListener('keydown', onKeyDown);
+
   window.addEventListener('resize', onResize);
 
   dlg.addEventListener('close', () => {
+    window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('resize', onResize);
     renderObserver.disconnect();
     currentObserver.disconnect();
