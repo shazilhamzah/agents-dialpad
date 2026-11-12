@@ -2778,6 +2778,235 @@ async function openPdfReader(project, path, meta) {
   let currentZoom = 1.0;
   pageIndicator.textContent = `1 / ${numPages}`;
 
+  const fileKey = `${project}/${path}`;
+  function savePosition(pg) {
+    try {
+      const raw = localStorage.getItem('ag_pdf_pos');
+      const posMap = raw ? JSON.parse(raw) : {};
+      posMap[fileKey] = { page: pg, zoom: currentZoom, t: Date.now() };
+      const pruned = (typeof PdfUtil !== 'undefined') ? PdfUtil.prunePositionMap(posMap, 50) : posMap;
+      localStorage.setItem('ag_pdf_pos', JSON.stringify(pruned));
+    } catch {}
+  }
+
+  function scrollToPage(p, behavior = 'smooth') {
+    const validP = Math.max(1, Math.min(numPages, p));
+    currentPage = validP;
+    pageIndicator.textContent = `${currentPage} / ${numPages}`;
+    savePosition(currentPage);
+    const wrapper = pageWrappers[validP - 1];
+    if (wrapper) {
+      wrapper.scrollIntoView({ behavior, block: 'start' });
+    }
+  }
+
+  pageIndicator.onclick = () => {
+    const html = `
+      <h2>Go to page</h2>
+      <p class="lede">Enter page number (1–${numPages})</p>
+      <form class="pdf-jump-form" onsubmit="return false;">
+        <input type="text" inputmode="numeric" pattern="[0-9]*" class="pdf-jump-input" value="${currentPage}" style="width: 100%; font-size: 16px; margin-bottom: 12px;" />
+        <div class="actions">
+          <button type="button" class="btn secondary btn-cancel">Cancel</button>
+          <button type="submit" class="btn primary btn-go">Go</button>
+        </div>
+      </form>
+    `;
+    const jumpDlg = openSheet(html, 'Go to page');
+    const input = $('.pdf-jump-input', jumpDlg);
+    const cancelBtn = $('.btn-cancel', jumpDlg);
+    const form = $('.pdf-jump-form', jumpDlg);
+
+    cancelBtn.onclick = () => jumpDlg.close();
+    form.onsubmit = () => {
+      const val = parseInt(input.value, 10);
+      if (!isNaN(val) && val >= 1 && val <= numPages) {
+        scrollToPage(val);
+      }
+      jumpDlg.close();
+    };
+    setTimeout(() => input?.focus(), 50);
+  };
+
+  const scrubberTrack = document.createElement('div');
+  scrubberTrack.className = 'pdf-scrubber-track';
+  const scrubberThumb = document.createElement('div');
+  scrubberThumb.className = 'pdf-scrubber-thumb';
+  const scrubberBubble = document.createElement('div');
+  scrubberBubble.className = 'pdf-scrubber-bubble';
+  scrubberBubble.textContent = `Page ${currentPage}`;
+  scrubberThumb.appendChild(scrubberBubble);
+  scrubberTrack.appendChild(scrubberThumb);
+  body.appendChild(scrubberTrack);
+
+  let scrubberFadeTimer = null;
+  function updateScrubber() {
+    const maxScroll = scrollContainer.scrollHeight - scrollContainer.clientHeight;
+    if (maxScroll <= 0) return;
+    const trackH = scrubberTrack.clientHeight - 44;
+    const top = Math.max(0, Math.min(trackH, (scrollContainer.scrollTop / maxScroll) * trackH));
+    scrubberThumb.style.top = top + 'px';
+    scrubberBubble.textContent = `Page ${currentPage}`;
+
+    scrubberTrack.classList.add('visible');
+    clearTimeout(scrubberFadeTimer);
+    scrubberFadeTimer = setTimeout(() => {
+      if (!scrubberTrack.classList.contains('dragging')) {
+        scrubberTrack.classList.remove('visible');
+      }
+    }, 1500);
+  }
+
+  scrollContainer.addEventListener('scroll', updateScrubber);
+
+  let isScrubbing = false;
+  scrubberThumb.addEventListener('pointerdown', (e) => {
+    scrubberThumb.setPointerCapture(e.pointerId);
+    isScrubbing = true;
+    scrubberTrack.classList.add('dragging');
+  });
+
+  function onScrubMove(clientY) {
+    const rect = scrubberTrack.getBoundingClientRect();
+    const trackH = rect.height - 44;
+    const relY = Math.max(0, Math.min(trackH, clientY - rect.top - 22));
+    scrubberThumb.style.top = relY + 'px';
+
+    const ratio = trackH > 0 ? relY / trackH : 0;
+    const scrubPage = Math.max(1, Math.min(numPages, Math.round(ratio * (numPages - 1)) + 1));
+    scrubberBubble.textContent = `Page ${scrubPage}`;
+
+    if (numPages <= 300) {
+      scrollToPage(scrubPage, 'auto');
+    }
+    return scrubPage;
+  }
+
+  scrubberThumb.addEventListener('pointermove', (e) => {
+    if (!isScrubbing) return;
+    onScrubMove(e.clientY);
+  });
+
+  scrubberThumb.addEventListener('pointerup', (e) => {
+    if (!isScrubbing) return;
+    const targetPage = onScrubMove(e.clientY);
+    if (numPages > 300) {
+      scrollToPage(targetPage, 'smooth');
+    }
+    isScrubbing = false;
+    scrubberTrack.classList.remove('dragging');
+    clearTimeout(scrubberFadeTimer);
+    scrubberFadeTimer = setTimeout(() => scrubberTrack.classList.remove('visible'), 1500);
+  });
+
+  let docOutline = null;
+  try {
+    docOutline = await pdfDoc.getOutline();
+  } catch {}
+
+  if (!docOutline || docOutline.length === 0) {
+    outlineBtn.style.display = 'none';
+  } else {
+    outlineBtn.onclick = () => {
+      const flat = (typeof PdfUtil !== 'undefined') ? PdfUtil.flattenOutline(docOutline) : [];
+      let listHtml = '<div class="pdf-outline-list">';
+      for (let i = 0; i < flat.length; i++) {
+        const item = flat[i];
+        const pl = Math.min(item.level * 16, 64);
+        listHtml += `<button type="button" class="pdf-outline-item" data-idx="${i}" style="padding-left: ${12 + pl}px;"><span>${esc(item.title)}</span></button>`;
+      }
+      listHtml += '</div>';
+
+      const outlineDlg = openSheet(`<h2>Outline</h2>${listHtml}`, 'Outline');
+      $$('.pdf-outline-item', outlineDlg).forEach((btn) => {
+        btn.onclick = async () => {
+          const idx = parseInt(btn.dataset.idx, 10);
+          const item = flat[idx];
+          outlineDlg.close();
+          if (!item) return;
+
+          let dest = item.dest;
+          if (typeof dest === 'string') {
+            try { dest = await pdfDoc.getDestination(dest); } catch {}
+          }
+          if (Array.isArray(dest) && dest[0]) {
+            try {
+              const pageIdx = await pdfDoc.getPageIndex(dest[0]);
+              scrollToPage(pageIdx + 1);
+            } catch {}
+          }
+        };
+      });
+    };
+  }
+
+  thumbsBtn.onclick = () => {
+    let gridHtml = '<div class="pdf-thumbs-grid">';
+    for (let p = 1; p <= numPages; p++) {
+      const isCur = (p === currentPage);
+      gridHtml += `
+        <div class="pdf-thumb-card${isCur ? ' current' : ''}" data-page="${p}">
+          <div class="pdf-thumb-canvas-box" data-page="${p}">
+            <span class="pdf-thumb-label">Page ${p}</span>
+          </div>
+          <span class="pdf-thumb-label">${p}</span>
+        </div>
+      `;
+    }
+    gridHtml += '</div>';
+
+    const thumbsDlg = openSheet(`<h2>Thumbnails</h2>${gridHtml}`, 'Thumbnails');
+    thumbsDlg.classList.add('wide');
+
+    const curCard = $(`.pdf-thumb-card[data-page="${currentPage}"]`, thumbsDlg);
+    if (curCard) curCard.scrollIntoView({ block: 'center' });
+
+    $$('.pdf-thumb-card', thumbsDlg).forEach((card) => {
+      card.onclick = () => {
+        const p = parseInt(card.dataset.page, 10);
+        thumbsDlg.close();
+        scrollToPage(p);
+      };
+    });
+
+    const gridEl = $('.pdf-thumbs-grid', thumbsDlg);
+    const thumbBoxes = $$('.pdf-thumb-canvas-box', thumbsDlg);
+
+    const thumbObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          const p = parseInt(entry.target.dataset.page, 10);
+          thumbObserver.unobserve(entry.target);
+          renderThumbnail(p, entry.target);
+        }
+      }
+    }, {
+      root: gridEl,
+      rootMargin: '100px 0px',
+    });
+
+    thumbBoxes.forEach((b) => thumbObserver.observe(b));
+    thumbsDlg.addEventListener('close', () => thumbObserver.disconnect());
+
+    async function renderThumbnail(pageNum, box) {
+      try {
+        const pg = await pdfDoc.getPage(pageNum);
+        const vp1 = pg.getViewport({ scale: 1 });
+        const targetW = 120;
+        const scale = targetW / vp1.width;
+        const vp = pg.getViewport({ scale });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(vp.width);
+        canvas.height = Math.floor(vp.height);
+        const ctx = canvas.getContext('2d');
+        await pg.render({ canvasContext: ctx, viewport: vp }).promise;
+        box.innerHTML = '';
+        box.appendChild(canvas);
+      } catch {}
+    }
+  };
+
   const page1 = await pdfDoc.getPage(1);
   const p1Vp = page1.getViewport({ scale: 1 });
   const defaultAspectRatio = p1Vp.height / p1Vp.width;
@@ -2947,6 +3176,61 @@ async function openPdfReader(project, path, meta) {
       } catch (tlErr) {
         // TextLayer error shouldn't prevent canvas view
       }
+
+      // Render Link annotations
+      try {
+        const annots = await page.getAnnotations({ intent: 'display' });
+        for (const a of annots) {
+          if (a.subtype !== 'Link' || !a.rect) continue;
+          const rect = viewport.convertToViewportRectangle(a.rect);
+          const left = Math.min(rect[0], rect[2]);
+          const top = Math.min(rect[1], rect[3]);
+          const width = Math.abs(rect[0] - rect[2]);
+          const height = Math.abs(rect[1] - rect[3]);
+
+          const linkEl = document.createElement('a');
+          linkEl.className = 'pdf-link-overlay';
+          linkEl.style.left = `${Math.round(left)}px`;
+          linkEl.style.top = `${Math.round(top)}px`;
+          linkEl.style.width = `${Math.round(width)}px`;
+          linkEl.style.height = `${Math.round(height)}px`;
+
+          if (a.dest) {
+            linkEl.setAttribute('role', 'button');
+            linkEl.setAttribute('aria-label', 'Go to page');
+            linkEl.onclick = async (e) => {
+              e.preventDefault();
+              let dest = a.dest;
+              if (typeof dest === 'string') {
+                try { dest = await pdfDoc.getDestination(dest); } catch {}
+              }
+              if (Array.isArray(dest) && dest[0]) {
+                try {
+                  const pageIdx = await pdfDoc.getPageIndex(dest[0]);
+                  scrollToPage(pageIdx + 1);
+                } catch {}
+              }
+            };
+          } else if (a.url) {
+            const safeUrl = (typeof PdfUtil !== 'undefined') ? PdfUtil.filterLinkUrl(a.url) : null;
+            if (safeUrl) {
+              linkEl.href = safeUrl;
+              linkEl.onclick = async (e) => {
+                e.preventDefault();
+                const ok = await confirmSheet({
+                  title: 'Open external link?',
+                  body: esc(safeUrl),
+                  confirm: 'Open link',
+                });
+                if (ok) {
+                  window.open(safeUrl, '_blank', 'noopener,noreferrer');
+                }
+              };
+            }
+          }
+          wrapper.appendChild(linkEl);
+        }
+      } catch (annotErr) {}
     } catch (err) {
       if (err?.name === 'RenderingCancelledException') {
         renderedCanvases.delete(pageNum);
@@ -3005,6 +3289,43 @@ async function openPdfReader(project, path, meta) {
     renderObserver.observe(w);
     currentObserver.observe(w);
   });
+
+  // Restore saved position if any
+  let initialPage = 1;
+  try {
+    const raw = localStorage.getItem('ag_pdf_pos');
+    if (raw) {
+      const posMap = JSON.parse(raw);
+      const saved = posMap[fileKey];
+      if (saved && saved.page && saved.page > 1 && saved.page <= numPages) {
+        initialPage = saved.page;
+        if (saved.zoom && saved.zoom >= 0.5 && saved.zoom <= 5.0) {
+          currentZoom = saved.zoom;
+        }
+      }
+    }
+  } catch {}
+
+  if (initialPage > 1) {
+    setTimeout(() => {
+      scrollToPage(initialPage, 'auto');
+      const chip = document.createElement('div');
+      chip.className = 'pdf-resume-chip';
+      chip.innerHTML = `<span>Resumed at page ${initialPage}</span> · <button type="button">Start over</button>`;
+      body.appendChild(chip);
+
+      const startOverBtn = $('button', chip);
+      if (startOverBtn) {
+        startOverBtn.onclick = () => {
+          scrollToPage(1, 'smooth');
+          chip.remove();
+        };
+      }
+      setTimeout(() => {
+        if (chip.parentNode) chip.remove();
+      }, 4000);
+    }, 50);
+  }
 
   let resizeTimer = null;
   function onResize() {
