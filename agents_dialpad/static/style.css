@@ -1069,6 +1069,92 @@ body.is-locked dialog {
   justify-content: center;
 }
 
+/* full-screen viewers on phones, wide dialog on desktop */
+dialog.viewer {
+  border: 0;
+  padding: 0;
+  margin: auto;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.viewer::backdrop {
+  background: var(--scrim);
+  animation: fade-in 200ms var(--ease);
+}
+
+.viewer-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 16px;
+}
+
+@media (min-width: 600px) {
+  dialog.viewer {
+    width: min(94vw, 60rem);
+    height: min(88dvh, 45rem);
+    max-height: min(88dvh, 45rem);
+    border-radius: var(--r-l);
+    animation: sheet-in var(--t-sheet) var(--ease);
+  }
+}
+
+@media (max-width: 599px) {
+  dialog.viewer {
+    inset: 0;
+    width: 100%;
+    height: var(--vh, 100dvh);
+    max-height: none;
+    border-radius: 0;
+    margin: 0;
+    animation: viewer-slide-in var(--t-sheet) var(--ease);
+  }
+  .viewer-body {
+    padding: 0;
+  }
+  dialog.viewer .viewer-top {
+    padding-top: max(8px, var(--sa-t));
+    padding-left: max(12px, var(--sa-l));
+    padding-right: max(12px, var(--sa-r));
+    margin-bottom: 0;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+  }
+}
+
+@keyframes viewer-slide-in {
+  from { transform: translateX(100%); }
+  to { transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.viewer {
+    animation: fade-in var(--t-sheet) var(--ease) !important;
+  }
+}
+
+dialog.viewer .image-viewer-box,
+dialog.viewer .code-viewer-container,
+dialog.viewer .csv-box,
+dialog.viewer .markdown-preview-box {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  height: auto;
+  margin: 0;
+}
+dialog.viewer .file-card {
+  flex: 1;
+  min-height: 0;
+  justify-content: center;
+}
+
 /* viewer header & controls */
 .viewer-top {
   display: flex;

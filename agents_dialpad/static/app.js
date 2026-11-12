@@ -235,6 +235,76 @@ function openSheet(html, label) {
   return dlg;
 }
 
+function openViewer(label) {
+  $$('dialog.viewer:not([open])').forEach((d) => d.remove());
+  const originElement = document.activeElement;
+  const dlg = document.createElement('dialog');
+  dlg.className = 'viewer';
+  if (label) dlg.setAttribute('aria-label', label);
+  dlg.innerHTML = '<div class="viewer-body"></div>';
+  document.body.appendChild(dlg);
+
+  dlg.addEventListener('close', () => {
+    dlg.remove();
+    updateSheetOpen();
+    if (originElement && originElement.focus) {
+      try { originElement.focus(); } catch {}
+    }
+  });
+
+  // Swipe from the left edge (first 24 px) to go back / dismiss
+  let startX = null;
+  let startY = null;
+  let isEdgeSwipe = false;
+
+  dlg.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    const rect = dlg.getBoundingClientRect();
+    const relX = e.clientX - rect.left;
+    if (relX <= 24) {
+      startX = e.clientX;
+      startY = e.clientY;
+      isEdgeSwipe = true;
+      dlg.style.transition = 'none';
+    }
+  });
+
+  dlg.addEventListener('pointermove', (e) => {
+    if (!isEdgeSwipe || startX === null) return;
+    const dx = e.clientX - startX;
+    const dy = Math.abs(e.clientY - startY);
+    if (dy > Math.max(20, dx * 1.5)) {
+      isEdgeSwipe = false;
+      dlg.style.transform = '';
+      return;
+    }
+    if (dx > 0) {
+      dlg.style.transform = `translateX(${dx}px)`;
+    }
+  });
+
+  const onEdgeEnd = (e) => {
+    if (!isEdgeSwipe || startX === null) return;
+    const dx = e.clientX - startX;
+    isEdgeSwipe = false;
+    startX = null;
+    startY = null;
+    dlg.style.transition = '';
+    if (dx > 80) {
+      dlg.close();
+    } else {
+      dlg.style.transform = '';
+    }
+  };
+
+  dlg.addEventListener('pointerup', onEdgeEnd);
+  dlg.addEventListener('pointercancel', onEdgeEnd);
+
+  dlg.showModal();
+  updateSheetOpen();
+  return dlg;
+}
+
 function confirmSheet({ title, body, confirm, danger }) {
   return new Promise((resolve) => {
     const dlg = openSheet(`<h2>${esc(title)}</h2><p class="lede">${esc(body)}</p>
@@ -2223,9 +2293,9 @@ async function openImageViewer(project, path, meta) {
     return openFileMetadata(project, path, meta);
   }
 
-  const dlg = openSheet('<h2>' + esc(meta.name) + '</h2><p class="lede">Loading image…</p>', meta.name);
-  dlg.classList.add('wide');
-  const body = $('.sheet-body', dlg);
+  const dlg = openViewer(meta.name);
+  const body = $('.viewer-body', dlg);
+  body.innerHTML = '<h2>' + esc(meta.name) + '</h2><p class="lede">Loading image…</p>';
 
   const abortCtrl = new AbortController();
   dlg.addEventListener('close', () => abortCtrl.abort());
@@ -2287,7 +2357,7 @@ async function openImageViewer(project, path, meta) {
   const fitBtn = document.createElement('button');
   fitBtn.type = 'button';
   fitBtn.className = 'btn secondary viewer-toggle-btn';
-  fitBtn.textContent = '100%';
+  fitBtn.textContent = 'Fit';
   controls.appendChild(fitBtn);
 
   const moreBtn = document.createElement('button');
@@ -2323,101 +2393,32 @@ async function openImageViewer(project, path, meta) {
   box.appendChild(img);
   body.appendChild(box);
 
-  const actions = document.createElement('div');
-  actions.className = 'actions';
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'btn secondary';
-  closeBtn.textContent = 'Close';
-  closeBtn.onclick = () => dlg.close();
-  actions.appendChild(closeBtn);
-  body.appendChild(actions);
+  const gestures = window.Gestures || (typeof Gestures !== 'undefined' ? Gestures : null);
+  let pinch = null;
+  if (gestures && gestures.attachPinchPan) {
+    pinch = gestures.attachPinchPan(box, img, {
+      minScale: 0.5,
+      maxScale: 5.0,
+      onTransform: (st) => {
+        img.style.transform = `translate(${st.x}px, ${st.y}px) scale(${st.scale})`;
+        const isFit = Math.abs(st.scale - 1) < 0.05;
+        fitBtn.textContent = isFit ? '2.5×' : 'Fit';
+      },
+    });
 
-  let scale = 1;
-  let posX = 0;
-  let posY = 0;
-  let isFit = true;
-
-  function updateTransform() {
-    img.style.transform = `translate(${posX}px, ${posY}px) scale(${scale})`;
-    fitBtn.textContent = isFit ? '100%' : 'Fit';
-  }
-
-  fitBtn.onclick = () => {
-    if (isFit) {
-      scale = 2;
-      posX = 0;
-      posY = 0;
-      isFit = false;
-    } else {
-      scale = 1;
-      posX = 0;
-      posY = 0;
-      isFit = true;
-    }
-    updateTransform();
-  };
-
-  const activePointers = new Map();
-  let startDist = 0;
-  let startScale = 1;
-  let lastPanX = 0;
-  let lastPanY = 0;
-  let lastTapTime = 0;
-
-  box.addEventListener('pointerdown', (e) => {
-    box.setPointerCapture(e.pointerId);
-    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    img.classList.add('dragging');
-
-    if (activePointers.size === 1) {
-      lastPanX = e.clientX;
-      lastPanY = e.clientY;
-      const now = Date.now();
-      if (now - lastTapTime < 300) {
-        fitBtn.click();
+    fitBtn.onclick = () => {
+      const curState = pinch.getState();
+      const isFit = Math.abs(curState.scale - 1) < 0.05;
+      if (isFit) {
+        const rect = box.getBoundingClientRect();
+        const nw = img.naturalWidth || rect.width;
+        const nh = img.naturalHeight || rect.height;
+        pinch.setState({ scale: 2.5, x: (rect.width - 2.5 * nw) / 2, y: (rect.height - 2.5 * nh) / 2 });
+      } else {
+        pinch.reset();
       }
-      lastTapTime = now;
-    } else if (activePointers.size === 2) {
-      const pts = [...activePointers.values()];
-      startDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-      startScale = scale;
-    }
-  });
-
-  box.addEventListener('pointermove', (e) => {
-    if (!activePointers.has(e.pointerId)) return;
-    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-
-    if (activePointers.size === 1 && scale > 1) {
-      const dx = e.clientX - lastPanX;
-      const dy = e.clientY - lastPanY;
-      posX += dx;
-      posY += dy;
-      lastPanX = e.clientX;
-      lastPanY = e.clientY;
-      updateTransform();
-    } else if (activePointers.size === 2 && startDist > 0) {
-      const pts = [...activePointers.values()];
-      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-      scale = Math.max(0.5, Math.min(5, startScale * (dist / startDist)));
-      isFit = Math.abs(scale - 1) < 0.05;
-      updateTransform();
-    }
-  });
-
-  const onPointerUp = (e) => {
-    activePointers.delete(e.pointerId);
-    if (activePointers.size === 0) {
-      img.classList.remove('dragging');
-    } else if (activePointers.size === 1) {
-      const remaining = [...activePointers.values()][0];
-      lastPanX = remaining.x;
-      lastPanY = remaining.y;
-    }
-  };
-  box.addEventListener('pointerup', onPointerUp);
-  box.addEventListener('pointercancel', onPointerUp);
+    };
+  }
 }
 
 let pdfjsModule = null;
@@ -2614,9 +2615,9 @@ async function openPdfViewer(project, path, meta) {
 }
 
 async function openTextViewer(project, path, meta) {
-  const dlg = openSheet('<h2>' + esc(meta.name) + '</h2><p class="lede">Loading file…</p>', meta.name);
-  dlg.classList.add('wide');
-  const body = $('.sheet-body', dlg);
+  const dlg = openViewer(meta.name);
+  const body = $('.viewer-body', dlg);
+  body.innerHTML = '<h2>' + esc(meta.name) + '</h2><p class="lede">Loading file…</p>';
 
   let rawText = '';
   let isTruncated = false;
@@ -2941,9 +2942,9 @@ async function openTextViewer(project, path, meta) {
 }
 
 async function openFileMetadata(project, path, preloadedMeta) {
-  const dlg = openSheet('<h2>File details</h2><p class="lede">Loading…</p>', 'File details');
-  dlg.classList.add('wide');
-  const body = $('.sheet-body', dlg);
+  const dlg = openViewer('File details');
+  const body = $('.viewer-body', dlg);
+  body.innerHTML = '<h2>File details</h2><p class="lede">Loading…</p>';
   try {
     const meta = preloadedMeta || await getJSON(`/projects/${encodeURIComponent(project)}/files/meta?path=${encodeURIComponent(path)}`);
     const iconName = meta.kind === 'image' ? 'image' : meta.kind === 'pdf' ? 'pdf' : (meta.kind === 'text' || meta.kind === 'markdown' || meta.kind === 'json' || meta.kind === 'csv') ? 'code' : 'file';
