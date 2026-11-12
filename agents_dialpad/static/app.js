@@ -2519,12 +2519,6 @@ async function openPdfReader(project, path, meta) {
   moreBtn.className = 'btn secondary icon-btn';
   moreBtn.setAttribute('aria-label', 'Document options');
   moreBtn.innerHTML = icon('more');
-  moreBtn.onclick = (e) => {
-    openMenu(e.currentTarget, [
-      { icon: 'download', label: 'Download / Share', run: () => saveFile(project, path, meta.name, moreBtn) },
-      { icon: 'copy', label: 'Copy path', run: async () => { await copyText(path); toast('Path copied'); } },
-    ]);
-  };
   controls.appendChild(moreBtn);
   topBar.appendChild(controls);
   body.appendChild(topBar);
@@ -2596,6 +2590,66 @@ async function openPdfReader(project, path, meta) {
   zoomOutBtn.onclick = () => applyZoom(currentZoom / 1.25);
   zoomInBtn.onclick = () => applyZoom(currentZoom * 1.25);
   fitBtn.onclick = () => applyZoom(1.0);
+
+  let isDarkPages = false;
+  try {
+    isDarkPages = localStorage.getItem('ag_pdf_dark') === '1';
+  } catch {}
+
+  function applyDarkMode(enabled) {
+    isDarkPages = enabled;
+    dlg.classList.toggle('dark-pages', isDarkPages);
+    darkBtn.classList.toggle('active', isDarkPages);
+    try {
+      localStorage.setItem('ag_pdf_dark', isDarkPages ? '1' : '0');
+    } catch {}
+  }
+
+  darkBtn.onclick = () => applyDarkMode(!isDarkPages);
+  applyDarkMode(isDarkPages);
+
+  pageIndicator.setAttribute('aria-live', 'polite');
+  pageIndicator.setAttribute('aria-atomic', 'true');
+
+  moreBtn.onclick = (e) => {
+    openMenu(e.currentTarget, [
+      { icon: 'download', label: 'Download / Share', run: () => saveFile(project, path, meta.name, moreBtn) },
+      { icon: 'copy', label: 'Copy path', run: async () => { await copyText(path); toast('Path copied'); } },
+      {
+        icon: 'file',
+        label: 'Document info',
+        run: async () => {
+          let info = {};
+          if (pdfDoc) {
+            try {
+              const metaObj = await pdfDoc.getMetadata();
+              info = metaObj?.info || {};
+            } catch {}
+          }
+          const docHtml = `
+            <h2>Document info</h2>
+            <div class="file-card-meta" style="margin-top: 12px; display: grid; gap: 8px;">
+              <div><strong>Title:</strong> ${esc(info.Title || meta.name)}</div>
+              <div><strong>Author:</strong> ${esc(info.Author || '—')}</div>
+              <div><strong>Pages:</strong> ${pdfDoc ? pdfDoc.numPages : 1}</div>
+              <div><strong>PDF Version:</strong> ${esc(info.PDFFormatVersion || '1.4')}</div>
+              <div><strong>File size:</strong> ${humanSize(meta.size)}</div>
+            </div>
+            <div class="actions" style="margin-top: 16px;">
+              <button type="button" class="btn secondary btn-close-info">Close</button>
+            </div>
+          `;
+          const infoDlg = openSheet(docHtml, 'Document info');
+          $('.btn-close-info', infoDlg).onclick = () => infoDlg.close();
+        },
+      },
+      {
+        icon: 'moon',
+        label: isDarkPages ? 'Light pages' : 'Dark pages',
+        run: () => applyDarkMode(!isDarkPages),
+      },
+    ]);
+  };
 
   // Search Bar under top bar
   const searchBar = document.createElement('div');
@@ -3701,7 +3755,19 @@ async function openPdfReader(project, path, meta) {
       }
     }
     if (e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)) return;
-    if (e.key === '+' || e.key === '=') {
+    if (e.key === 'ArrowDown' || e.key === 'PageDown') {
+      e.preventDefault();
+      scrollToPage(currentPage + 1);
+    } else if (e.key === 'ArrowUp' || e.key === 'PageUp') {
+      e.preventDefault();
+      scrollToPage(currentPage - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      scrollToPage(1);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      scrollToPage(numPages);
+    } else if (e.key === '+' || e.key === '=') {
       e.preventDefault();
       applyZoom(currentZoom * 1.25);
     } else if (e.key === '-' || e.key === '_') {
