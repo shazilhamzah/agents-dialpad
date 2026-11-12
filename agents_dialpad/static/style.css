@@ -251,6 +251,7 @@ svg.i { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: current
 /* ---------- chat list ---------- */
 .chats { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: var(--sa-b); scroll-padding-bottom: var(--sa-b); overscroll-behavior: contain; }
 .chat-row {
+  contain: layout paint;
   display: flex; align-items: center; gap: 12px; min-height: 68px; padding: 10px 16px;
   text-decoration: none; color: inherit; border-bottom: 1px solid var(--line);
   transition: background-color var(--t-fast) var(--ease);
@@ -286,7 +287,16 @@ svg.i { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: current
 .msgs-wrap { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .msgs { position: relative; flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
 .thread { max-width: var(--measure); margin: 0 auto; padding: 16px var(--gutter) 28px; }
-.msg { margin: 0 0 20px; }
+.msg {
+  margin: 0 0 20px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+  contain: layout paint;
+}
+.live-slot.msg {
+  content-visibility: visible;
+  contain: none;
+}
 .msg.user { display: flex; justify-content: flex-end; }
 .bubble {
   max-width: min(86%, 36rem); padding: 9px 14px; border-radius: 20px 20px 6px 20px;
@@ -504,13 +514,14 @@ dialog.sheet::backdrop { background: var(--scrim); animation: fade-in 200ms var(
   dialog.sheet {
     width: 100%;
     max-width: 100%;
-    inset: auto 0 var(--keyboard-h, 0px) 0;
+    inset: auto 0 0 0;
     margin: auto 0 0;
     border-radius: var(--r-l) var(--r-l) 0 0;
     max-height: min(calc(var(--vh, 100dvh) - 16px), 85dvh);
-    padding-bottom: max(env(safe-area-inset-bottom), 12px);
+    padding-bottom: max(var(--sa-b), 12px);
     animation-name: sheet-up;
-    transition: inset-block-end var(--t-fast) var(--ease), bottom var(--t-fast) var(--ease);
+    transform: translateY(calc(-1 * var(--keyboard-h, 0px)));
+    transition: transform var(--t-fast) var(--ease);
   }
   .grab { display: block; }
   .actions .btn { flex: 1; }
@@ -925,6 +936,7 @@ body.is-locked dialog {
   scroll-padding-bottom: var(--sa-b);
 }
 .file-row {
+  contain: layout paint;
   display: flex;
   align-items: center;
   gap: 12px;

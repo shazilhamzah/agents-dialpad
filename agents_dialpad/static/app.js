@@ -1011,7 +1011,9 @@ async function refreshList() {
   if (!$('.shell') || state.query) return;
   try {
     const d = await getJSON('/chats');
-    const sig = JSON.stringify(d.chats);
+    const runningId = cur && cur.live ? cur.chat.id : null;
+    const { chatListSignature } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
+    const sig = chatListSignature ? chatListSignature(d.chats, runningId) : JSON.stringify(d.chats);
     if (sig !== state.sig) {
       state.sig = sig;
       state.chats = d.chats;
@@ -1022,7 +1024,13 @@ async function refreshList() {
     if (e instanceof AuthError) { forgetToken(); showLogin('That token was rejected. Paste the current one.'); }
   }
 }
-setInterval(() => { if (!document.hidden) refreshList(); }, 8000);
+setInterval(() => {
+  if (document.hidden) return;
+  if (document.body.classList.contains('sheet-open') || document.querySelector('dialog[open]')) return;
+  const shell = $('.shell');
+  if (window.innerWidth < 760 && shell && shell.dataset.view === 'chat') return;
+  refreshList();
+}, 8000);
 
 async function loadInfo() { state.info = await getJSON('/info'); return state.info; }
 const providerLabel = (name) => { const p = state.info && state.info.providers.find((x) => x.name === name); return p ? p.label : name; };
@@ -1347,6 +1355,9 @@ function createChatView(chat, els) {
     els,
     onRunningChange: null,
     _renderQueued: false,
+    _idleChunkId: null,
+    renderedEvents: 0,
+    lastMdTime: 0,
 
     renderThread() {
       if (!this.els.thread) return;
@@ -1355,17 +1366,124 @@ function createChatView(chat, els) {
       if (this.chat.imported && (!this.chat.messages || this.chat.messages.length === 0)) {
         topNote = '<div class="thread-note">Continued from a session on the computer. Earlier messages stay there, but the agent remembers them.</div>';
       }
-      this.els.thread.innerHTML = topNote + this.chat.messages.map(msgHTML).join('') + '<div class="live-slot"></div>';
+      const msgs = this.chat.messages || [];
+      if (this._idleChunkId) {
+        if (typeof cancelIdleCallback !== 'undefined') cancelIdleCallback(this._idleChunkId);
+        else clearTimeout(this._idleChunkId);
+        this._idleChunkId = null;
+      }
+      if (msgs.length <= 40) {
+        this.els.thread.innerHTML = topNote + msgs.map(msgHTML).join('') + '<div class="live-slot"></div>';
+        this.renderLive();
+        return;
+      }
+
+      // Render the last 40 first
+      const last40 = msgs.slice(-40);
+      this.els.thread.innerHTML = last40.map(msgHTML).join('') + '<div class="live-slot"></div>';
       this.renderLive();
+
+      // Chunked prepending of older messages (40 at a time)
+      let nextEnd = msgs.length - 40;
+      const scheduleChunk = () => {
+        const scheduleFn = typeof requestIdleCallback !== 'undefined' ? requestIdleCallback : (cb) => setTimeout(cb, 16);
+        this._idleChunkId = scheduleFn(() => {
+          if (!this.els.thread || nextEnd <= 0) return;
+          const start = Math.max(0, nextEnd - 40);
+          const chunk = msgs.slice(start, nextEnd);
+          nextEnd = start;
+
+          const prevH = this.els.msgs ? this.els.msgs.scrollHeight : 0;
+          const prevTop = this.els.msgs ? this.els.msgs.scrollTop : 0;
+
+          const temp = document.createElement('div');
+          const isFirstChunk = (start === 0);
+          temp.innerHTML = (isFirstChunk ? topNote : '') + chunk.map(msgHTML).join('');
+
+          while (temp.lastChild) {
+            this.els.thread.insertBefore(temp.lastChild, this.els.thread.firstChild);
+          }
+
+          if (this.els.msgs) {
+            const addedH = this.els.msgs.scrollHeight - prevH;
+            this.els.msgs.scrollTop = prevTop + addedH;
+          }
+
+          if (nextEnd > 0) scheduleChunk();
+        });
+      };
+      scheduleChunk();
     },
 
     renderLive() {
       if (!this.els.thread) return;
-      const el = this.els.thread.querySelector('.live-slot');
-      if (!el) return;
-      if (!this.live) { el.className = 'live-slot'; el.innerHTML = ''; return; }
-      el.className = 'live-slot msg assistant';
-      el.innerHTML = `<div class="prose">${assistantHTML(this.live.events, true)}</div>`;
+      const slot = this.els.thread.querySelector('.live-slot');
+      if (!slot) return;
+      if (!this.live || !this.live.events.length) {
+        slot.className = 'live-slot';
+        slot.innerHTML = '';
+        this.renderedEvents = 0;
+        this.lastMdTime = 0;
+        return;
+      }
+      slot.className = 'live-slot msg assistant';
+
+      let container = slot.querySelector('.live-container');
+      if (!container) {
+        slot.innerHTML = '<div class="prose live-container"></div>';
+        container = slot.querySelector('.live-container');
+        this.renderedEvents = 0;
+      }
+
+      const { splitLiveEvents } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
+      if (!splitLiveEvents) {
+        container.innerHTML = assistantHTML(this.live.events, true);
+        return;
+      }
+
+      const split = splitLiveEvents(this.live.events, this.renderedEvents);
+
+      // Render completed blocks into permanent DOM children
+      for (const b of split.completedBlocks) {
+        const div = document.createElement('div');
+        div.className = 'live-block';
+        if (b.kind === 'text') {
+          div.innerHTML = Markdown.render(b.text);
+        } else if (b.kind === 'tool') {
+          div.innerHTML = assistantHTML([b.useEvent, b.resultEvent], true);
+        } else if (b.kind === 'approval') {
+          div.innerHTML = assistantHTML([b.approvalEvent, b.resultEvent], true);
+        } else if (b.kind === 'error' || b.kind === 'done') {
+          div.innerHTML = assistantHTML([b.event], true);
+        }
+        container.appendChild(div);
+      }
+      this.renderedEvents = split.renderedIndex;
+
+      // Update pending block
+      let pendingEl = container.querySelector('.live-pending');
+      if (!split.pending) {
+        if (pendingEl) pendingEl.remove();
+      } else {
+        if (!pendingEl) {
+          pendingEl = document.createElement('div');
+          pendingEl.className = 'live-pending';
+          container.appendChild(pendingEl);
+        }
+        if (split.pending.kind === 'text') {
+          const now = performance.now();
+          if (now - this.lastMdTime >= 100) {
+            this.lastMdTime = now;
+            pendingEl.innerHTML = Markdown.render(split.pending.text);
+          } else {
+            pendingEl.textContent = split.pending.text;
+          }
+        } else if (split.pending.kind === 'tool') {
+          pendingEl.innerHTML = assistantHTML([split.pending.useEvent], true);
+        } else if (split.pending.kind === 'approval') {
+          pendingEl.innerHTML = assistantHTML([split.pending.approvalEvent], true);
+        }
+      }
     },
 
     scheduleRender() {
@@ -1405,6 +1523,8 @@ function createChatView(chat, els) {
       const gen = ++this.gen, ctrl = new AbortController();
       this.ctrl = ctrl;
       this.live = { events: [] };
+      this.renderedEvents = 0;
+      this.lastMdTime = 0;
       this.setRunning(true);
       this.renderLive();
       this.scrollToEnd(true);
@@ -1477,6 +1597,11 @@ function createChatView(chat, els) {
       if (this.ctrl) {
         this.ctrl.abort();
         this.ctrl = null;
+      }
+      if (this._idleChunkId) {
+        if (typeof cancelIdleCallback !== 'undefined') cancelIdleCallback(this._idleChunkId);
+        else clearTimeout(this._idleChunkId);
+        this._idleChunkId = null;
       }
     }
   };
@@ -2315,6 +2440,8 @@ async function openPdfViewer(project, path, meta) {
       try { pdfDoc.destroy(); } catch {}
       pdfDoc = null;
     }
+    const canvases = dlg.querySelectorAll('canvas');
+    canvases.forEach((c) => { c.width = 0; c.height = 0; });
   }
   dlg.addEventListener('close', cleanup);
 
