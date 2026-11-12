@@ -1,7 +1,7 @@
 // Minimal service worker: makes the app installable and lets the shell open offline.
 // API calls are never cached.
-const CACHE = 'agents-dialpad-shell-v16';
-const PDFJS_CACHE = 'pdfjs-4.10.38';
+const CACHE = 'agents-dialpad-shell-v17';
+const PDFJS_CACHE = 'pdfjs-4.10.38-r2';
 const SHELL = ['/', '/style.css', '/markdown.js', '/files_util.js', '/render_util.js', '/gestures.js', '/pdf_util.js', '/app.js', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/logo-mark.svg', '/logo-lockup.svg', '/favicon.ico', '/launch-1290x2796-dark.png', '/launch-1290x2796-light.png', '/launch-2796x1290-dark.png', '/launch-2796x1290-light.png', '/launch-1179x2556-dark.png', '/launch-1179x2556-light.png', '/launch-2556x1179-dark.png', '/launch-2556x1179-light.png'];
 
 self.addEventListener('install', (e) => {

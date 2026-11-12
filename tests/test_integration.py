@@ -2205,3 +2205,11 @@ def test_gzip_compression_for_static_only_not_stream(env):
 
 
 
+
+
+def test_pdfjs_modules_served_as_javascript(env):
+    client, _ = env()
+    for path in ("/vendor/pdfjs/pdf.min.mjs", "/vendor/pdfjs/pdf.worker.min.mjs"):
+        r = client.get(path)
+        assert r.status_code == 200
+        assert r.headers.get("content-type", "").split(";")[0] in ("text/javascript", "application/javascript")

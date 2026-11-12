@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import hashlib
 import json
 import logging
+import mimetypes
 import re
 import secrets
 import time
@@ -22,6 +23,11 @@ from starlette.responses import FileResponse, PlainTextResponse
 from pathlib import Path
 import sys
 from . import applock, config, desk, devices, export, files, gitview, pairing, push, quick, schedules, uploads
+
+# Browsers refuse ES modules (PDF.js is .mjs) unless they are served as JavaScript.
+# Windows can map .mjs to text/plain, so set it explicitly.
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("text/javascript", ".js")
 from .keepawake import KeepAwake
 from .providers import PLANNED, PROVIDERS
 from .runs import RunManager
