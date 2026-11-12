@@ -35,9 +35,9 @@ jobs:
       - name: Python compiles
         run: uv run python -m compileall -q agents_dialpad
       - name: Frontend syntax check
-        run: node --check agents_dialpad/static/app.js && node --check agents_dialpad/static/markdown.js && node --check agents_dialpad/static/sw.js
-      - name: Markdown renderer tests
-        run: node --test tests/js/markdown.test.js
+        run: node --check agents_dialpad/static/app.js && node --check agents_dialpad/static/markdown.js && node --check agents_dialpad/static/files_util.js && node --check agents_dialpad/static/render_util.js && node --check agents_dialpad/static/gestures.js && node --check agents_dialpad/static/pdf_util.js && node --check agents_dialpad/static/sw.js
+      - name: Frontend JavaScript unit tests
+        run: node --test tests/js/markdown.test.js tests/js/csv.test.js tests/js/files.test.js tests/js/render_util.test.js tests/js/gestures.test.js tests/js/pdf_util.test.js
       - name: Build the wheel
         run: uv build
       - name: Install the wheel into a clean environment and run it
