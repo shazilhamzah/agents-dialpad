@@ -93,7 +93,19 @@
 }
 
 /* ---------- base ---------- */
-*, *::before, *::after { box-sizing: border-box; }
+*, *::before, *::after {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+button, a, input, select, textarea, [role="button"], .chat-row, .file-row, .change-row, .desk-row, .crumb-btn, .chip, summary {
+  touch-action: manipulation;
+}
+
+button, .btn, .icon-btn, svg.i, .chip, .chat-row, .file-row, .change-row, .desk-row, .crumb-btn, .grab, .bar, .crumb-sep, .chat-sec-label {
+  -webkit-touch-callout: none;
+  user-select: none;
+}
 
 /* ---------- scrollbars ---------- */
 * {
@@ -329,7 +341,41 @@ svg.i { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: current
 @media (hover: hover) { .md-copy:hover { background: var(--line); color: var(--text); } }
 .md-copy:active { transform: scale(.97); }
 .md-copy.done { color: var(--ok); }
-@media (pointer: coarse) { .md-code-bar { min-height: 44px; } .md-copy { min-height: 44px; min-width: 56px; } }
+.change-row:active, .desk-row:active, .menu button:active, .viewer-toggle-btn:active, .btn-sm:active {
+  background: var(--surface-2);
+}
+@media (pointer: coarse) {
+  .md-code-bar { min-height: 44px; }
+  .md-copy { min-height: 44px; min-width: 56px; }
+
+  input, textarea, select,
+  .search input, .find-bar input, .files-filter, .sheet input, .sheet select {
+    font-size: max(1rem, 16px) !important;
+  }
+
+  .btn, .icon-btn, .menu button, .file-row, .change-row, .desk-row, .crumb-btn, .clip-btn {
+    min-height: 44px;
+  }
+  .btn-sm, .viewer-toggle-btn {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 6px 12px;
+  }
+  .chip {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+  .text-btn, .approval-copy {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    padding: 6px 12px;
+  }
+  .att-rm {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
 .md-code pre { margin: 0; padding: 12px 14px; overflow-x: auto; font: .8125rem/1.6 var(--font-mono); tab-size: 4; -webkit-overflow-scrolling: touch; }
 .md-code code { font: inherit; }
 .md-table { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-m); -webkit-overflow-scrolling: touch; }
@@ -590,7 +636,7 @@ dialog.sheet.wide { width: min(94vw, 60rem); }
   .change-badge.U { background: rgba(255, 123, 127, .18); }
 }
 
-.changes-list { display: flex; flex-direction: column; gap: 4px; margin: 12px 0; max-height: 60vh; overflow-y: auto; }
+.changes-list { display: flex; flex-direction: column; gap: 4px; margin: 12px 0; max-height: 60vh; overflow-y: auto; -webkit-overflow-scrolling: touch; scroll-padding-bottom: var(--sa-b); }
 .change-row {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 10px 12px;
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-s);
@@ -875,6 +921,8 @@ body.is-locked dialog {
   margin: 10px 0;
   max-height: 60vh;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  scroll-padding-bottom: var(--sa-b);
 }
 .file-row {
   display: flex;

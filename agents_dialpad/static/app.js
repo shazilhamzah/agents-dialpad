@@ -182,16 +182,54 @@ function openSheet(html, label) {
   dlg.addEventListener('click', (e) => {
     if (e.target === dlg || e.target.closest('[data-close]')) dlg.close();   // tap the scrim, or any Close/Done/Cancel button
   });
-  const grab = $('.grab', dlg);                                                     // drag the grabber down to dismiss
   let y0 = null;
-  grab.addEventListener('pointerdown', (e) => { y0 = e.clientY; grab.setPointerCapture(e.pointerId); dlg.style.animation = 'none'; dlg.style.transition = 'none'; });
-  grab.addEventListener('pointermove', (e) => { if (y0 !== null) dlg.style.transform = `translateY(${Math.max(0, e.clientY - y0)}px)`; });
-  const end = (e) => {
-    if (y0 === null) return;
-    const dy = e.clientY - y0; y0 = null; dlg.style.transition = '';
-    if (dy > 90) dlg.close(); else dlg.style.transform = '';
+  let t0 = 0;
+  let lastY = 0;
+  let lastT = 0;
+
+  const onPointerDown = (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (e.target.closest('button, input, select, textarea, a, .actions')) return;
+    const rect = dlg.getBoundingClientRect();
+    const isGrab = e.target.closest('.grab');
+    const isHeader = e.target.closest('h2, .lede') || (e.clientY - rect.top <= 64);
+    if (!isGrab && !isHeader) return;
+
+    y0 = e.clientY;
+    t0 = performance.now();
+    lastY = y0;
+    lastT = t0;
+    dlg.setPointerCapture(e.pointerId);
+    dlg.style.animation = 'none';
+    dlg.style.transition = 'none';
   };
-  grab.addEventListener('pointerup', end); grab.addEventListener('pointercancel', end);
+
+  const onPointerMove = (e) => {
+    if (y0 === null) return;
+    lastY = e.clientY;
+    lastT = performance.now();
+    const dy = Math.max(0, e.clientY - y0);
+    dlg.style.transform = dy > 0 ? `translateY(${dy}px)` : '';
+  };
+
+  const onPointerEnd = (e) => {
+    if (y0 === null) return;
+    const dy = e.clientY - y0;
+    const dt = Math.max(1, performance.now() - t0);
+    const velocity = dy / dt;
+    y0 = null;
+    dlg.style.transition = '';
+    if (dy > 90 || (velocity >= 0.5 && dy > 15)) {
+      dlg.close();
+    } else {
+      dlg.style.transform = '';
+    }
+  };
+
+  dlg.addEventListener('pointerdown', onPointerDown);
+  dlg.addEventListener('pointermove', onPointerMove);
+  dlg.addEventListener('pointerup', onPointerEnd);
+  dlg.addEventListener('pointercancel', onPointerEnd);
   dlg.showModal();
   updateSheetOpen();
   return dlg;
@@ -1509,6 +1547,7 @@ function scrollToApproval(reqId) {
 function buildPane(chat) {
   const disabledAgents = (state.info && state.info.disabled_agents) || [];
   const isDisabled = disabledAgents.includes(chat.provider);
+  const enterToSend = state.enterToSend || store.get('ag_enter_to_send') === '1';
   const composerHtml = isDisabled
     ? `<div class="composer-in"><p class="disabled-msg">${esc(providerLabel(chat.provider))} is turned off in config.json</p></div>`
     : `<div class="composer-in">
@@ -1518,7 +1557,7 @@ function buildPane(chat) {
         <input type="file" id="file-input" multiple accept="image/*,.pdf,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py" hidden>
         <button class="icon-btn clip-btn" id="btn-clip" type="button" aria-label="Attach files">${icon('clip')}</button>
         <div class="field"><label class="sr" for="input">Message</label>
-          <textarea id="input" rows="1" placeholder="Message" enterkeyhint="enter"></textarea></div>
+          <textarea id="input" rows="1" placeholder="Message" enterkeyhint="${enterToSend ? 'send' : 'enter'}"></textarea></div>
         <button class="send" id="send" type="submit" aria-label="Send">${icon('up')}</button>
       </div>
     </div>`;
@@ -1657,9 +1696,13 @@ function buildPane(chat) {
     const field = $('.field');
     if (field) field.addEventListener('click', (e) => { if (e.target === e.currentTarget) input.focus(); });
     input.addEventListener('input', autosize);
+    input.addEventListener('focus', () => {
+      setTimeout(() => { if (cur) cur.scrollToEnd(false); }, 120);
+      setTimeout(() => { if (cur) cur.scrollToEnd(false); }, 350);
+    });
     input.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' || e.isComposing) return;
-      const send = e.ctrlKey || e.metaKey;
+      const send = enterToSend ? !e.shiftKey : (e.ctrlKey || e.metaKey);
       if (send) { e.preventDefault(); if (cur && !cur.live) sendMessage(cur); }
     });
     autosize();
@@ -3321,6 +3364,9 @@ if (window.visualViewport) {
       if (khVal !== lastKh) {
         lastKh = khVal;
         document.documentElement.style.setProperty('--keyboard-h', khVal);
+        if (cur && document.activeElement && document.activeElement.id === 'input') {
+          setTimeout(() => { if (cur) cur.scrollToEnd(false); }, 50);
+        }
       }
       if (vv.scale === 1 && vv.offsetTop) window.scrollTo(0, 0);
     });
