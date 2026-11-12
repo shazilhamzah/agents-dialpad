@@ -8,6 +8,11 @@
 :root {
   color-scheme: light dark;
 
+  --sa-t: env(safe-area-inset-top, 0px);
+  --sa-r: env(safe-area-inset-right, 0px);
+  --sa-b: env(safe-area-inset-bottom, 0px);
+  --sa-l: env(safe-area-inset-left, 0px);
+
   --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 
@@ -115,6 +120,12 @@ body {
   -webkit-font-smoothing: antialiased;
   overscroll-behavior: none;
 }
+body.sheet-open {
+  overflow: hidden;
+}
+.thread, .files-list, .changes-list, dialog.sheet, .desk-list, .quick-out, .diff-container, .code-viewer-body, .csv-box, .markdown-preview-box {
+  overscroll-behavior: contain;
+}
 button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
 a { color: var(--accent-text); }
@@ -156,7 +167,7 @@ svg.i { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: current
 .shell {
   height: var(--vh, 100dvh);
   display: grid; grid-template-columns: minmax(0, 1fr);
-  padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right);
+  padding-left: var(--sa-l); padding-right: var(--sa-r);
 }
 .side, .pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--canvas); }
 .shell[data-view="list"] .pane { display: none; }
@@ -199,7 +210,7 @@ svg.i { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: current
 /* ---------- header bar ---------- */
 .bar {
   position: relative; flex: none; display: flex; align-items: center; gap: 2px;
-  min-height: 56px; padding: 6px 6px 6px 16px; padding-top: max(6px, env(safe-area-inset-top));
+  min-height: 56px; padding: 6px 6px 6px 16px; padding-top: max(6px, var(--sa-t));
   background: var(--surface); border-bottom: 1px solid var(--line);
 }
 .bar.empty-bar {
@@ -226,7 +237,7 @@ svg.i { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: current
 .bar::after { display: none !important; }
 
 /* ---------- chat list ---------- */
-.chats { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: env(safe-area-inset-bottom); }
+.chats { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: var(--sa-b); scroll-padding-bottom: var(--sa-b); overscroll-behavior: contain; }
 .chat-row {
   display: flex; align-items: center; gap: 12px; min-height: 68px; padding: 10px 16px;
   text-decoration: none; color: inherit; border-bottom: 1px solid var(--line);
@@ -290,7 +301,7 @@ svg.i { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: current
 .err-actions { margin-top: 8px; }
 .disabled-msg { padding: 12px 16px; margin: 0; color: var(--text-3); text-align: center; font-size: .9375rem; }
 
-.jump { position: absolute; right: max(var(--gutter), 16px); bottom: 14px; z-index: 10; box-shadow: var(--shadow); background: var(--surface); border: 1px solid var(--line); color: var(--text); }
+.jump { position: absolute; right: max(var(--gutter), 16px, calc(var(--sa-r) + 8px)); bottom: max(14px, calc(var(--sa-b) + 8px)); z-index: 10; box-shadow: var(--shadow); background: var(--surface); border: 1px solid var(--line); color: var(--text); }
 .jump[hidden] { display: none !important; }
 
 /* rendered markdown */
@@ -400,7 +411,7 @@ svg.i { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: current
 .approval-status { font-size: .8125rem; color: var(--text-3); margin-top: 2px; }
 
 /* ---------- composer ---------- */
-.composer { flex: none; padding: 8px var(--gutter) 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); background: var(--canvas); }
+.composer { flex: none; padding: 8px max(var(--gutter), var(--sa-r)) max(10px, var(--sa-b)) max(var(--gutter), var(--sa-l)); background: var(--canvas); }
 .composer-in { max-width: var(--measure); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
 .composer .meta-row { display: flex; padding-left: 4px; min-width: 0; }
 .composer .row { display: flex; align-items: flex-end; gap: 8px; }
@@ -497,8 +508,8 @@ dialog.sheet::backdrop { background: var(--scrim); animation: fade-in 200ms var(
 
 /* toast */
 #toast {
-  position: fixed; left: 50%; bottom: max(84px, calc(env(safe-area-inset-bottom) + 76px)); z-index: 50;
-  max-width: min(92vw, 28rem); padding: 10px 16px; border-radius: 999px; background: var(--text); color: var(--canvas);
+  position: fixed; left: 50%; bottom: max(84px, calc(var(--sa-b) + 76px)); z-index: 50;
+  max-width: min(calc(100vw - var(--sa-l) - var(--sa-r) - 32px), 28rem); padding: 10px 16px; border-radius: 999px; background: var(--text); color: var(--canvas);
   font-size: .9375rem; box-shadow: var(--shadow); opacity: 0; transform: translate(-50%, 8px); pointer-events: none;
   transition: opacity var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
 }
@@ -510,10 +521,10 @@ dialog.sheet::backdrop { background: var(--scrim); animation: fade-in 200ms var(
   .bubble { max-width: 92%; }
 }
 @media (max-height: 480px) and (orientation: landscape) {
-  .bar { min-height: 48px; padding-top: max(2px, env(safe-area-inset-top)); padding-bottom: 2px; }
+  .bar { min-height: 48px; padding-top: max(2px, var(--sa-t)); padding-bottom: 2px; }
   .thread { padding-top: 8px; padding-bottom: 16px; }
   .msg { margin-bottom: 14px; }
-  .composer { padding-top: 4px; padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+  .composer { padding-top: 4px; padding-bottom: max(6px, var(--sa-b)); }
   .field textarea { max-height: 30dvh; }
   dialog.sheet { max-height: 94dvh; }
 }

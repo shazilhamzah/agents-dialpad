@@ -160,6 +160,14 @@ const state = {
 let cur = null;           // the open chat view (see createChatView)
 
 /* ===================== sheets, menu, confirm ===================== */
+function updateSheetOpen() {
+  if (document.querySelector('dialog[open]')) {
+    document.body.classList.add('sheet-open');
+  } else {
+    document.body.classList.remove('sheet-open');
+  }
+}
+
 function openSheet(html, label) {
   $$('dialog.sheet:not([open])').forEach((d) => d.remove());   // a closed sheet whose 'close' event is still pending
   const dlg = document.createElement('dialog');
@@ -167,7 +175,10 @@ function openSheet(html, label) {
   if (label) dlg.setAttribute('aria-label', label);
   dlg.innerHTML = `<div class="grab" aria-hidden="true"></div><div class="sheet-body">${html}</div>`;
   document.body.appendChild(dlg);
-  dlg.addEventListener('close', () => dlg.remove());
+  dlg.addEventListener('close', () => {
+    dlg.remove();
+    updateSheetOpen();
+  });
   dlg.addEventListener('click', (e) => {
     if (e.target === dlg || e.target.closest('[data-close]')) dlg.close();   // tap the scrim, or any Close/Done/Cancel button
   });
@@ -182,6 +193,7 @@ function openSheet(html, label) {
   };
   grab.addEventListener('pointerup', end); grab.addEventListener('pointercancel', end);
   dlg.showModal();
+  updateSheetOpen();
   return dlg;
 }
 
@@ -3293,13 +3305,29 @@ document.addEventListener('toggle', (e) => {
 /* ---- keep composer and sheets above on-screen keyboard (iOS does not resize layout viewport) ---- */
 if (window.visualViewport) {
   const vv = window.visualViewport;
+  let lastH = null;
+  let lastKh = null;
+  let rafId = null;
   const sync = () => {
-    document.documentElement.style.setProperty('--vh', vv.scale === 1 ? vv.height + 'px' : '100dvh');
-    const kh = Math.max(0, window.innerHeight - vv.height - (vv.offsetTop || 0));
-    document.documentElement.style.setProperty('--keyboard-h', kh + 'px');
-    if (vv.scale === 1 && vv.offsetTop) window.scrollTo(0, 0);
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      const vhVal = vv.scale === 1 ? Math.round(vv.height) + 'px' : '100dvh';
+      const khVal = Math.max(0, Math.round(window.innerHeight - vv.height - (vv.offsetTop || 0))) + 'px';
+      if (vhVal !== lastH) {
+        lastH = vhVal;
+        document.documentElement.style.setProperty('--vh', vhVal);
+      }
+      if (khVal !== lastKh) {
+        lastKh = khVal;
+        document.documentElement.style.setProperty('--keyboard-h', khVal);
+      }
+      if (vv.scale === 1 && vv.offsetTop) window.scrollTo(0, 0);
+    });
   };
-  vv.addEventListener('resize', sync); vv.addEventListener('scroll', sync); sync();
+  vv.addEventListener('resize', sync);
+  vv.addEventListener('scroll', sync);
+  sync();
 }
 
 /* ---- lock again when app has been hidden for longer than lockIdleMinutes ---- */

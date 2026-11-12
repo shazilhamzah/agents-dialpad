@@ -21,6 +21,10 @@ MARK_SVG = STATIC / "logo-mark.svg"
 
 BG = (0x09, 0x09, 0x0B)          # #09090b, the app's dark background (and manifest background_color)
 FG = (0x7A, 0xA7, 0xFF)          # #7aa7ff, the app's accent on dark
+BG_DARK = (0x09, 0x09, 0x0B)
+FG_DARK = (0x7A, 0xA7, 0xFF)
+BG_LIGHT = (0xF5, 0xF5, 0xF7)
+FG_LIGHT = (0x1A, 0x56, 0xE8)
 VIEWBOX = 256.0
 CENTER = (128.0, 126.0)          # centre of the mark's bounding box in the 256 x 256 viewBox
 SUBROWS = 8                      # vertical samples per pixel row (horizontal coverage is exact)
@@ -167,6 +171,47 @@ def ico(sizes=(16, 32, 48, 64, 128, 256), fit: float = 1.15) -> bytes:
     return header + entries + blobs
 
 
+def launch_png(width: int, height: int, dark: bool = True, polys=None) -> bytes:
+    """A launch/splash PNG for iOS devices with the mark centered."""
+    bg = BG_DARK if dark else BG_LIGHT
+    fg = FG_DARK if dark else FG_LIGHT
+    polys = polys if polys is not None else flatten(load_path())
+    mark_size = 216
+    cov = coverage(polys, mark_size, fit=1.0)
+
+    mark_row_bytes = []
+    for r in range(mark_size):
+        row = bytearray()
+        for c in cov[r]:
+            c = min(1.0, max(0.0, c))
+            row += bytes(round(bg[i] + (fg[i] - bg[i]) * c) for i in range(3))
+        mark_row_bytes.append(bytes(row))
+
+    y0 = (height - mark_size) // 2
+    x0 = (width - mark_size) // 2
+    x1 = x0 + mark_size
+
+    bg_pixel = bytes(bg)
+    blank_row = b"\x00" + bg_pixel * width
+    left_pad = bg_pixel * x0
+    right_pad = bg_pixel * (width - x1)
+
+    rows = []
+    for y in range(height):
+        if y0 <= y < y0 + mark_size:
+            rows.append(b"\x00" + left_pad + mark_row_bytes[y - y0] + right_pad)
+        else:
+            rows.append(blank_row)
+
+    raw = b"".join(rows)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
 if __name__ == "__main__":
     polys = flatten(load_path())
     for size, fit in ((180, 1.0), (192, 0.86), (512, 0.86)):     # 180 is the iOS home-screen icon (iOS rounds it itself)
@@ -176,3 +221,15 @@ if __name__ == "__main__":
     for target, sizes in ((STATIC / "favicon.ico", (16, 32, 48)), (ROOT / "scripts" / "agents-dialpad.ico", (16, 32, 48, 64, 128, 256))):
         target.write_bytes(ico(sizes))
         print("wrote", target)
+
+    launch_specs = (
+        (1290, 2796),  # iPhone 15 Pro Max portrait
+        (2796, 1290),  # iPhone 15 Pro Max landscape
+        (1179, 2556),  # Generic iPhone portrait
+        (2556, 1179),  # Generic iPhone landscape
+    )
+    for w, h in launch_specs:
+        for dark, theme in ((True, "dark"), (False, "light")):
+            target = STATIC / f"launch-{w}x{h}-{theme}.png"
+            target.write_bytes(launch_png(w, h, dark=dark, polys=polys))
+            print("wrote", target)
