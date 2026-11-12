@@ -2173,4 +2173,35 @@ def test_image_svg_is_not_served_as_svg_inline_for_view(env):
     assert "attachment" in r_dl.headers.get("Content-Disposition", "")
 
 
+def test_gzip_compression_for_static_only_not_stream(env):
+    client, h = env()
+    # /app.js with Accept-Encoding: gzip comes back gzipped
+    r_static = client.get("/app.js", headers={"Accept-Encoding": "gzip"})
+    assert r_static.status_code == 200
+    assert r_static.headers.get("content-encoding") == "gzip"
+
+    # Static cache-control headers
+    r_index = client.get("/")
+    assert r_index.status_code == 200
+    assert r_index.headers.get("cache-control") == "no-cache"
+
+    r_sw = client.get("/sw.js")
+    assert r_sw.status_code == 200
+    assert r_sw.headers.get("cache-control") == "no-cache"
+
+    r_manifest = client.get("/manifest.webmanifest")
+    assert r_manifest.status_code == 200
+    assert r_manifest.headers.get("cache-control") == "no-cache"
+
+    # Create chat and test stream route is never compressed
+    r_chat = client.post("/api/chats", json={"provider": "claude", "project": "workspace"}, headers=h)
+    assert r_chat.status_code == 200
+    chat_id = r_chat.json()["id"]
+
+    r_stream = client.get(f"/api/chats/{chat_id}/stream?start=0", headers={**h, "Accept-Encoding": "gzip"})
+    assert r_stream.status_code == 200
+    assert r_stream.headers.get("content-encoding") is None
+
+
+
 

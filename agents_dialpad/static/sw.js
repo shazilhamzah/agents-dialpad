@@ -1,23 +1,65 @@
 // Minimal service worker: makes the app installable and lets the shell open offline.
 // API calls are never cached.
-const CACHE = 'agents-dialpad-shell-v14';
-const SHELL = ['/', '/style.css', '/markdown.js', '/files_util.js', '/app.js', '/manifest.webmanifest', '/icon-192.png', '/logo-mark.svg', '/logo-lockup.svg', '/favicon.ico'];
+const CACHE = 'agents-dialpad-shell-v15';
+const PDFJS_CACHE = 'pdfjs-4.10.38';
+const SHELL = ['/', '/style.css', '/markdown.js', '/files_util.js', '/render_util.js', '/gestures.js', '/app.js', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/logo-mark.svg', '/logo-lockup.svg', '/favicon.ico', '/launch-1290x2796-dark.png', '/launch-1290x2796-light.png', '/launch-2796x1290-dark.png', '/launch-2796x1290-light.png', '/launch-1179x2556-dark.png', '/launch-1179x2556-light.png', '/launch-2556x1179-dark.png', '/launch-2556x1179-light.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+  const allowed = [CACHE, PDFJS_CACHE];
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => !allowed.includes(k)).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/') || url.pathname.startsWith('/push-action')) return;
-  // network first, fall back to cache
+
+  // Runtime cache for /vendor/pdfjs/*: cache on first use, cache-first afterwards
+  if (url.pathname.startsWith('/vendor/pdfjs/')) {
+    e.respondWith(
+      caches.open(PDFJS_CACHE).then(async (cache) => {
+        const cached = await cache.match(e.request);
+        if (cached) return cached;
+        const resp = await fetch(e.request);
+        if (resp && resp.status === 200) {
+          cache.put(e.request, resp.clone());
+        }
+        return resp;
+      })
+    );
+    return;
+  }
+
+  // Navigation requests: network with offline fallback to cached '/'
+  if (e.request.mode === 'navigate') {
+    e.respondWith(
+      fetch(e.request).then((resp) => {
+        const copy = resp.clone();
+        caches.open(CACHE).then((c) => c.put(e.request, copy));
+        return resp;
+      }).catch(async () => {
+        const cached = await caches.match(e.request);
+        return cached || caches.match('/');
+      })
+    );
+    return;
+  }
+
+  // Stale-while-revalidate for static shell assets
   e.respondWith(
-    fetch(e.request).then((r) => {
-      const copy = r.clone(); caches.open(CACHE).then((c) => c.put(e.request, copy)); return r;
-    }).catch(() => caches.match(e.request))
+    caches.open(CACHE).then(async (cache) => {
+      const cached = await cache.match(e.request);
+      const fetchPromise = fetch(e.request).then((resp) => {
+        if (resp && resp.status === 200) {
+          cache.put(e.request, resp.clone());
+        }
+        return resp;
+      }).catch(() => null);
+
+      return cached || (await fetchPromise) || caches.match(e.request);
+    })
   );
 });
 

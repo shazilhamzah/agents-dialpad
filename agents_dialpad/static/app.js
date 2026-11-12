@@ -1087,6 +1087,18 @@ async function refreshList() {
     if (sig !== state.sig) {
       state.sig = sig;
       state.chats = d.chats;
+      try {
+        const summary = d.chats.map((c) => ({
+          id: c.id,
+          title: c.title,
+          updated: c.updated,
+          project: c.project,
+          provider: c.provider,
+          pinned: !!c.pinned,
+          running: !!c.running,
+        }));
+        localStorage.setItem('ag_cached_chats', JSON.stringify(summary));
+      } catch {}
       renderList();
       if (!cur) showEmptyPane();
     }
@@ -2976,6 +2988,17 @@ async function openFiles(initialPath) {
   const project = cur.chat.project;
   let curPath = initialPath !== undefined ? initialPath : (state.fileDirs[project] || '');
 
+  if (!pdfjsModule) {
+    const prefetch = () => {
+      import('/vendor/pdfjs/pdf.min.mjs').then((m) => {
+        pdfjsModule = m;
+        pdfjsModule.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+      }).catch(() => {});
+    };
+    if (typeof requestIdleCallback !== 'undefined') requestIdleCallback(prefetch);
+    else setTimeout(prefetch, 50);
+  }
+
   const dlg = openSheet('<h2>Files</h2><p class="lede">Loading…</p>', 'Project files');
   dlg.classList.add('wide');
   const body = $('.sheet-body', dlg);
@@ -3555,6 +3578,18 @@ async function route() {
   }
   mountShell();
   const shell = $('.shell');
+  if (!state.chats.length) {
+    try {
+      const cached = localStorage.getItem('ag_cached_chats');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length) {
+          state.chats = parsed;
+          renderList();
+        }
+      }
+    } catch {}
+  }
   const mc = location.hash.match(/^#\/c\/([0-9a-f]{32})(?:\?(.*))?$/);
   if (mc) {
     shell.dataset.view = 'chat';

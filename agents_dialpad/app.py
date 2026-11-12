@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, R
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import FileResponse, PlainTextResponse
 
 from pathlib import Path
@@ -1216,7 +1217,16 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
 
         return JSONResponse({"ok": True})
 
-    app.mount("/", StaticFiles(directory=config.STATIC, html=True), name="static")
+    class StaticWithCacheControl(StaticFiles):
+        async def get_response(self, path: str, scope) -> Response:
+            resp = await super().get_response(path, scope)
+            p = path.strip("/. ")
+            if p in ("", "index.html", "sw.js", "manifest.webmanifest"):
+                resp.headers["Cache-Control"] = "no-cache"
+            return resp
+
+    static_app = GZipMiddleware(StaticWithCacheControl(directory=config.STATIC, html=True), minimum_size=1024)
+    app.mount("/", static_app, name="static")
     app.state.runs = runs
     app.state.cfg = cfg
     app.state.sched_state = sched_state
