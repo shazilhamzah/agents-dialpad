@@ -51,6 +51,9 @@ const ICON = {
   refresh: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   sidebar: '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
+  outline: '<line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
+  moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
 };
 const icon = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${ICON[n]}</svg>`;
 
@@ -2292,7 +2295,7 @@ async function openFileViewer(project, path) {
     return openImageViewer(project, path, meta);
   }
   if (meta.kind === 'pdf') {
-    return openPdfViewer(project, path, meta);
+    return openPdfReader(project, path, meta);
   }
   if (['text', 'markdown', 'json', 'csv'].includes(meta.kind)) {
     return openTextViewer(project, path, meta);
@@ -2434,21 +2437,36 @@ async function openImageViewer(project, path, meta) {
 }
 
 let pdfjsModule = null;
+const PDF_PREVIEW_MAX = 50 * 1024 * 1024;
 
-async function openPdfViewer(project, path, meta) {
-  if (meta.size > 50 * 1024 * 1024) {
+async function openPdfReader(project, path, meta) {
+  if (meta.size > PDF_PREVIEW_MAX) {
     return openFileMetadata(project, path, meta);
   }
 
-  const dlg = openSheet('<h2>' + esc(meta.name) + '</h2><p class="lede">Loading PDF…</p>', meta.name);
-  dlg.classList.add('wide');
-  const body = $('.sheet-body', dlg);
+  const folderPath = path.includes('/') ? path.substring(0, path.lastIndexOf('/')) : '';
+  const dlg = openViewer(meta.name);
+  dlg.classList.add('pdf-reader-dlg');
+  const body = $('.viewer-body', dlg);
+  body.classList.add('pdf-reader-body');
 
   const abortCtrl = new AbortController();
   dlg.addEventListener('close', () => abortCtrl.abort());
 
   let pdfDoc = null;
+  let activeRenderTask = null;
+  let pageObserver = null;
+
   function cleanup() {
+    abortCtrl.abort();
+    if (activeRenderTask) {
+      try { activeRenderTask.cancel(); } catch {}
+      activeRenderTask = null;
+    }
+    if (pageObserver) {
+      pageObserver.disconnect();
+      pageObserver = null;
+    }
     if (pdfDoc) {
       try { pdfDoc.destroy(); } catch {}
       pdfDoc = null;
@@ -2458,36 +2476,7 @@ async function openPdfViewer(project, path, meta) {
   }
   dlg.addEventListener('close', cleanup);
 
-  try {
-    if (!pdfjsModule) {
-      pdfjsModule = await import('/vendor/pdfjs/pdf.min.mjs');
-      pdfjsModule.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
-    }
-
-    const res = await api(`/projects/${encodeURIComponent(project)}/files/content?path=${encodeURIComponent(path)}&download=0`, {
-      signal: abortCtrl.signal,
-    });
-    const arrayBuffer = await res.arrayBuffer();
-
-    const loadingTask = pdfjsModule.getDocument({
-      data: arrayBuffer,
-      isEvalSupported: false,
-      cMapPacked: false,
-      disableFontFace: true,
-    });
-    pdfDoc = await loadingTask.promise;
-  } catch (e) {
-    if (abortCtrl.signal.aborted) return;
-    dlg.close();
-    openFileMetadata(project, path, meta);
-    toast("Couldn't display this PDF; use Download");
-    return;
-  }
-
-  const folderPath = path.includes('/') ? path.substring(0, path.lastIndexOf('/')) : '';
-  const numPages = pdfDoc.numPages;
-
-  body.innerHTML = '';
+  // Top Bar
   const topBar = document.createElement('div');
   topBar.className = 'viewer-top';
 
@@ -2511,21 +2500,24 @@ async function openPdfViewer(project, path, meta) {
   const controls = document.createElement('div');
   controls.className = 'viewer-controls';
 
-  const pageIndicator = document.createElement('span');
-  pageIndicator.className = 'pdf-page-indicator';
-  pageIndicator.textContent = `Page 1 / ${numPages}`;
+  const pageIndicator = document.createElement('button');
+  pageIndicator.type = 'button';
+  pageIndicator.className = 'btn secondary pdf-page-indicator';
+  pageIndicator.setAttribute('aria-label', 'Page number');
+  pageIndicator.textContent = '…';
   controls.appendChild(pageIndicator);
 
-  const jumpBtn = document.createElement('button');
-  jumpBtn.type = 'button';
-  jumpBtn.className = 'btn secondary viewer-toggle-btn';
-  jumpBtn.textContent = 'Go to…';
-  controls.appendChild(jumpBtn);
+  const searchBtn = document.createElement('button');
+  searchBtn.type = 'button';
+  searchBtn.className = 'btn secondary icon-btn';
+  searchBtn.setAttribute('aria-label', 'Search in document');
+  searchBtn.innerHTML = icon('search');
+  controls.appendChild(searchBtn);
 
   const moreBtn = document.createElement('button');
   moreBtn.type = 'button';
   moreBtn.className = 'btn secondary icon-btn';
-  moreBtn.setAttribute('aria-label', 'File options');
+  moreBtn.setAttribute('aria-label', 'Document options');
   moreBtn.innerHTML = icon('more');
   moreBtn.onclick = (e) => {
     openMenu(e.currentTarget, [
@@ -2537,23 +2529,212 @@ async function openPdfViewer(project, path, meta) {
   topBar.appendChild(controls);
   body.appendChild(topBar);
 
-  const pdfContainer = document.createElement('div');
-  pdfContainer.className = 'pdf-viewer-container';
-  body.appendChild(pdfContainer);
+  // Loading Progress Bar under top bar
+  const progressTrack = document.createElement('div');
+  progressTrack.className = 'pdf-progress-track';
+  const progressBar = document.createElement('div');
+  progressBar.className = 'pdf-progress-bar indeterminate';
+  progressTrack.appendChild(progressBar);
+  body.appendChild(progressTrack);
 
-  const actions = document.createElement('div');
-  actions.className = 'actions';
-  const closeBtn = document.createElement('button');
-  closeBtn.type = 'button';
-  closeBtn.className = 'btn secondary';
-  closeBtn.textContent = 'Close';
-  closeBtn.onclick = () => dlg.close();
-  actions.appendChild(closeBtn);
-  body.appendChild(actions);
+  // Scroll Container & Pages Container
+  const scrollContainer = document.createElement('div');
+  scrollContainer.className = 'pdf-scroll';
+  const pagesContainer = document.createElement('div');
+  pagesContainer.className = 'pdf-pages';
+  scrollContainer.appendChild(pagesContainer);
+  body.appendChild(scrollContainer);
+
+  // Bottom Toolbar
+  const toolbar = document.createElement('div');
+  toolbar.className = 'pdf-toolbar';
+
+  const outlineBtn = document.createElement('button');
+  outlineBtn.type = 'button';
+  outlineBtn.className = 'btn secondary icon-btn';
+  outlineBtn.setAttribute('aria-label', 'Outline');
+  outlineBtn.innerHTML = icon('outline');
+  toolbar.appendChild(outlineBtn);
+
+  const thumbsBtn = document.createElement('button');
+  thumbsBtn.type = 'button';
+  thumbsBtn.className = 'btn secondary icon-btn';
+  thumbsBtn.setAttribute('aria-label', 'Thumbnails');
+  thumbsBtn.innerHTML = icon('grid');
+  toolbar.appendChild(thumbsBtn);
+
+  const zoomOutBtn = document.createElement('button');
+  zoomOutBtn.type = 'button';
+  zoomOutBtn.className = 'btn secondary';
+  zoomOutBtn.textContent = '−';
+  zoomOutBtn.setAttribute('aria-label', 'Zoom out');
+  toolbar.appendChild(zoomOutBtn);
+
+  const fitBtn = document.createElement('button');
+  fitBtn.type = 'button';
+  fitBtn.className = 'btn secondary';
+  fitBtn.textContent = 'Fit';
+  fitBtn.setAttribute('aria-label', 'Fit width');
+  toolbar.appendChild(fitBtn);
+
+  const zoomInBtn = document.createElement('button');
+  zoomInBtn.type = 'button';
+  zoomInBtn.className = 'btn secondary';
+  zoomInBtn.textContent = '+';
+  zoomInBtn.setAttribute('aria-label', 'Zoom in');
+  toolbar.appendChild(zoomInBtn);
+
+  const darkBtn = document.createElement('button');
+  darkBtn.type = 'button';
+  darkBtn.className = 'btn secondary icon-btn';
+  darkBtn.setAttribute('aria-label', 'Dark pages');
+  darkBtn.innerHTML = icon('moon');
+  toolbar.appendChild(darkBtn);
+
+  body.appendChild(toolbar);
+
+  // Password Prompt Sheet
+  let pwdDlg = null;
+  function handlePassword(callback, reason) {
+    if (pwdDlg) {
+      const errEl = $('.pdf-password-error', pwdDlg);
+      if (errEl) errEl.style.display = 'block';
+      const input = $('.pdf-password-input', pwdDlg);
+      if (input) {
+        input.value = '';
+        input.focus();
+      }
+      return;
+    }
+    const html = `
+      <h2>Password protected</h2>
+      <p class="lede">This document requires a password to open.</p>
+      <div class="pdf-password-error" style="display: ${reason === 2 ? 'block' : 'none'};">Wrong password</div>
+      <form class="pdf-password-form" onsubmit="return false;">
+        <input type="password" class="pdf-password-input" autocomplete="off" placeholder="Password" style="width: 100%; margin-bottom: 12px; font-size: 16px;" />
+        <div class="actions">
+          <button type="button" class="btn secondary btn-cancel">Cancel</button>
+          <button type="submit" class="btn primary btn-unlock">Unlock</button>
+        </div>
+      </form>
+    `;
+    pwdDlg = openSheet(html, 'Password protected');
+    const input = $('.pdf-password-input', pwdDlg);
+    const cancelBtn = $('.btn-cancel', pwdDlg);
+    const form = $('.pdf-password-form', pwdDlg);
+
+    let submitted = false;
+    pwdDlg.addEventListener('close', () => {
+      if (!submitted) {
+        dlg.close();
+        try { callback(new Error('Password cancelled')); } catch {}
+      }
+      pwdDlg = null;
+    });
+
+    cancelBtn.onclick = () => pwdDlg.close();
+
+    form.onsubmit = () => {
+      const val = input.value;
+      if (!val) return;
+      submitted = true;
+      pwdDlg.close();
+      pwdDlg = null;
+      callback(val);
+    };
+
+    setTimeout(() => input?.focus(), 50);
+  }
+
+  // Load Document: Range First, Single Fallback to arrayBuffer()
+  try {
+    if (!pdfjsModule) {
+      pdfjsModule = await import('/vendor/pdfjs/pdf.min.mjs');
+      pdfjsModule.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
+    }
+
+    const fileUrl = `/api/projects/${encodeURIComponent(project)}/files/content?path=${encodeURIComponent(path)}&download=0`;
+    let loadedDoc = null;
+
+    try {
+      const unlock = sessionStorage.getItem('ag_unlock');
+      const httpHeaders = {
+        Authorization: 'Bearer ' + token,
+        ...(unlock ? { 'X-Unlock': unlock } : {}),
+      };
+      const loadingTask = pdfjsModule.getDocument({
+        url: fileUrl,
+        httpHeaders,
+        disableAutoFetch: true,
+        disableStream: false,
+        isEvalSupported: false,
+        cMapPacked: false,
+        disableFontFace: true,
+      });
+      loadingTask.onPassword = handlePassword;
+      loadedDoc = await loadingTask.promise;
+    } catch (rangeErr) {
+      if (abortCtrl.signal.aborted || !dlg.open) return;
+      console.warn('PDF Range load failed, falling back to full download:', rangeErr);
+    }
+
+    if (!loadedDoc && dlg.open && !abortCtrl.signal.aborted) {
+      progressBar.classList.remove('indeterminate');
+      const res = await api(fileUrl.replace('/api', ''), { signal: abortCtrl.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const total = meta.size || Number(res.headers.get('content-length')) || 0;
+      let arrayBuffer;
+      if (res.body && window.ReadableStream) {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let received = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          received += value.length;
+          if (total > 0) {
+            const pct = Math.min(100, Math.round((received / total) * 100));
+            progressBar.style.width = pct + '%';
+          }
+        }
+        const combined = new Uint8Array(received);
+        let offset = 0;
+        for (const c of chunks) {
+          combined.set(c, offset);
+          offset += c.length;
+        }
+        arrayBuffer = combined;
+      } else {
+        arrayBuffer = await res.arrayBuffer();
+      }
+      const fallbackTask = pdfjsModule.getDocument({
+        data: arrayBuffer,
+        isEvalSupported: false,
+        cMapPacked: false,
+        disableFontFace: true,
+      });
+      fallbackTask.onPassword = handlePassword;
+      loadedDoc = await fallbackTask.promise;
+    }
+
+    if (!loadedDoc) throw new Error('PDF failed to load');
+    pdfDoc = loadedDoc;
+  } catch (err) {
+    if (abortCtrl.signal.aborted || !dlg.open) return;
+    dlg.close();
+    openFileMetadata(project, path, meta);
+    toast("Couldn't display this PDF; use Download");
+    return;
+  }
+
+  progressTrack.style.display = 'none';
+  const numPages = pdfDoc.numPages;
+  pageIndicator.textContent = `1 / ${numPages}`;
 
   const pageWrappers = [];
   const renderedPages = new Set();
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
 
   for (let pageNum = 1; pageNum <= numPages; pageNum++) {
     const wrapper = document.createElement('div');
@@ -2567,17 +2748,9 @@ async function openPdfViewer(project, path, meta) {
     stub.textContent = `Page ${pageNum}`;
     wrapper.appendChild(stub);
 
-    pdfContainer.appendChild(wrapper);
+    pagesContainer.appendChild(wrapper);
     pageWrappers.push(wrapper);
   }
-
-  jumpBtn.onclick = () => {
-    const raw = prompt(`Enter page number (1–${numPages}):`);
-    const targetPage = parseInt(raw, 10);
-    if (!isNaN(targetPage) && targetPage >= 1 && targetPage <= numPages) {
-      pageWrappers[targetPage - 1].scrollIntoView({ behavior: 'smooth' });
-    }
-  };
 
   async function renderPage(pageNum, wrapper) {
     if (renderedPages.has(pageNum)) return;
@@ -2585,7 +2758,7 @@ async function openPdfViewer(project, path, meta) {
     try {
       const page = await pdfDoc.getPage(pageNum);
       const initialViewport = page.getViewport({ scale: 1 });
-      const containerWidth = Math.min(pdfContainer.clientWidth * 0.92, 800);
+      const containerWidth = Math.min(scrollContainer.clientWidth * 0.92, 800);
       const scale = (containerWidth / initialViewport.width);
       const viewport = page.getViewport({ scale });
 
@@ -2602,29 +2775,34 @@ async function openPdfViewer(project, path, meta) {
       wrapper.style.minHeight = 'auto';
       wrapper.appendChild(canvas);
 
-      await page.render({ canvasContext: ctx, viewport }).promise;
-    } catch (err) {
-      wrapper.innerHTML = `<div class="pdf-page-stub">Error rendering page ${pageNum}</div>`;
+      activeRenderTask = page.render({ canvasContext: ctx, viewport });
+      await activeRenderTask.promise;
+      activeRenderTask = null;
+    } catch (renderErr) {
+      if (renderErr?.name !== 'RenderingCancelledException') {
+        wrapper.innerHTML = `<div class="pdf-page-stub">Error rendering page ${pageNum}</div>`;
+      }
     }
   }
 
-  const observer = new IntersectionObserver((entries) => {
+  pageObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (entry.isIntersecting) {
         const pageNum = parseInt(entry.target.dataset.pageNum, 10);
-        pageIndicator.textContent = `Page ${pageNum} / ${numPages}`;
+        pageIndicator.textContent = `${pageNum} / ${numPages}`;
         renderPage(pageNum, entry.target);
       }
     }
   }, {
-    root: pdfContainer,
+    root: scrollContainer,
     rootMargin: '200px 0px',
     threshold: 0.1,
   });
 
-  pageWrappers.forEach((w) => observer.observe(w));
-  dlg.addEventListener('close', () => observer.disconnect());
+  pageWrappers.forEach((w) => pageObserver.observe(w));
 }
+
+const openPdfViewer = openPdfReader;
 
 async function openTextViewer(project, path, meta) {
   const dlg = openViewer(meta.name);

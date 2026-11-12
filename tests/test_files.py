@@ -249,3 +249,45 @@ def test_pdfjs_no_remote_network_urls():
         runtime_fetches = [u for u in found if not any(ns in u for ns in ("w3.org", "adobe.com", "purl.org", "mozilla.org/MPL"))]
         assert not runtime_fetches, f"Found remote fetch URLs in {p.name}: {runtime_fetches}"
 
+
+def test_files_content_range_request_and_denied_path(tmp_path: Path, monkeypatch):
+    from starlette.testclient import TestClient
+    from agents_dialpad.app import create_app
+    from agents_dialpad import config
+
+    monkeypatch.setattr(config, "DATA", tmp_path)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    pdf_path = ws / "sample.pdf"
+    content = b"%PDF-1.4 sample content for range request verification " * 10
+    pdf_path.write_bytes(content)
+
+    cfg = {
+        "projects": {"workspace": str(ws)},
+        "file_viewer": True,
+        "token": "test-token",
+        "port": 0,
+    }
+    app = create_app(cfg=cfg, token="test-token")
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-token", "Range": "bytes=0-100"}
+
+    # Range request returns 206, Content-Range, security headers kept
+    res = client.get("/api/projects/workspace/files/content?path=sample.pdf&download=0", headers=headers)
+    assert res.status_code == 206
+    assert res.headers.get("Content-Range") == f"bytes 0-100/{len(content)}"
+    assert res.headers.get("Accept-Ranges") == "bytes"
+    assert res.headers.get("X-Content-Type-Options") == "nosniff"
+    assert "no-store" in res.headers.get("Cache-Control", "")
+    assert "sandbox" in res.headers.get("Content-Security-Policy", "")
+    assert res.content == content[0:101]
+
+    # Denied path returns 404 (or 400 traversal) even with Range header
+    res_denied = client.get("/api/projects/workspace/files/content?path=../outside.txt&download=0", headers=headers)
+    assert res_denied.status_code in (400, 404)
+
+    # Missing file returns 404 with Range header
+    res_missing = client.get("/api/projects/workspace/files/content?path=nonexistent.pdf&download=0", headers=headers)
+    assert res_missing.status_code == 404
+
+
