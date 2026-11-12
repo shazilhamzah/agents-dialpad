@@ -2730,18 +2730,38 @@ async function openPdfReader(project, path, meta) {
 
   progressTrack.style.display = 'none';
   const numPages = pdfDoc.numPages;
+  let currentPage = 1;
+  let currentZoom = 1.0;
   pageIndicator.textContent = `1 / ${numPages}`;
 
+  const page1 = await pdfDoc.getPage(1);
+  const p1Vp = page1.getViewport({ scale: 1 });
+  const defaultAspectRatio = p1Vp.height / p1Vp.width;
+
+  const pageDimensions = new Map();
+  pageDimensions.set(1, { width: p1Vp.width, height: p1Vp.height, real: true });
+
+  function getFitWidth() {
+    const available = scrollContainer.clientWidth || 360;
+    return Math.max(100, Math.min(available - 24, 1200));
+  }
+
+  let fitWidth = getFitWidth();
+
   const pageWrappers = [];
-  const renderedPages = new Set();
-  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const renderedCanvases = new Map(); // pageNum -> { canvas, renderTask }
 
   for (let pageNum = 1; pageNum <= numPages; pageNum++) {
     const wrapper = document.createElement('div');
     wrapper.className = 'pdf-page-wrapper';
     wrapper.dataset.pageNum = String(pageNum);
-    wrapper.style.minHeight = '300px';
-    wrapper.style.width = 'min(92%, 800px)';
+    const aspect = pageDimensions.has(pageNum)
+      ? pageDimensions.get(pageNum).height / pageDimensions.get(pageNum).width
+      : defaultAspectRatio;
+    const w = Math.round(fitWidth * currentZoom);
+    const h = Math.round(w * aspect);
+    wrapper.style.width = w + 'px';
+    wrapper.style.height = h + 'px';
 
     const stub = document.createElement('div');
     stub.className = 'pdf-page-stub';
@@ -2752,54 +2772,208 @@ async function openPdfReader(project, path, meta) {
     pageWrappers.push(wrapper);
   }
 
-  async function renderPage(pageNum, wrapper) {
-    if (renderedPages.has(pageNum)) return;
-    renderedPages.add(pageNum);
-    try {
-      const page = await pdfDoc.getPage(pageNum);
-      const initialViewport = page.getViewport({ scale: 1 });
-      const containerWidth = Math.min(scrollContainer.clientWidth * 0.92, 800);
-      const scale = (containerWidth / initialViewport.width);
-      const viewport = page.getViewport({ scale });
+  let renderQueue = [];
+  let isRendering = false;
 
-      const canvas = document.createElement('canvas');
-      canvas.className = 'pdf-page-canvas';
-      const ctx = canvas.getContext('2d');
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
-      canvas.style.width = `${Math.floor(viewport.width)}px`;
-      canvas.style.height = `${Math.floor(viewport.height)}px`;
-      ctx.scale(dpr, dpr);
-
-      wrapper.innerHTML = '';
-      wrapper.style.minHeight = 'auto';
-      wrapper.appendChild(canvas);
-
-      activeRenderTask = page.render({ canvasContext: ctx, viewport });
-      await activeRenderTask.promise;
-      activeRenderTask = null;
-    } catch (renderErr) {
-      if (renderErr?.name !== 'RenderingCancelledException') {
-        wrapper.innerHTML = `<div class="pdf-page-stub">Error rendering page ${pageNum}</div>`;
+  function pruneOffscreenPages(curr) {
+    if (typeof PdfUtil === 'undefined') return;
+    const win = PdfUtil.getRenderWindow(curr, numPages, 2, 4);
+    for (const [p, item] of renderedCanvases.entries()) {
+      if (win.shouldRelease(p)) {
+        if (item.renderTask) {
+          try { item.renderTask.cancel(); } catch {}
+        }
+        if (item.canvas) {
+          item.canvas.width = 0;
+          item.canvas.height = 0;
+          item.canvas.remove();
+        }
+        renderedCanvases.delete(p);
+        const w = pageWrappers[p - 1];
+        if (w && !w.querySelector('.pdf-page-stub')) {
+          w.innerHTML = `<div class="pdf-page-stub">Page ${p}</div>`;
+        }
       }
     }
   }
 
-  pageObserver = new IntersectionObserver((entries) => {
+  async function processRenderQueue() {
+    if (isRendering || renderQueue.length === 0 || !dlg.open) return;
+    const pageNum = renderQueue.shift();
+    if (renderedCanvases.has(pageNum)) {
+      return processRenderQueue();
+    }
+    const wrapper = pageWrappers[pageNum - 1];
+    if (!wrapper) return processRenderQueue();
+
+    isRendering = true;
+    try {
+      const page = await pdfDoc.getPage(pageNum);
+      const vp1 = page.getViewport({ scale: 1 });
+
+      const knownDim = pageDimensions.get(pageNum);
+      if (!knownDim || !knownDim.real || knownDim.width !== vp1.width || knownDim.height !== vp1.height) {
+        pageDimensions.set(pageNum, { width: vp1.width, height: vp1.height, real: true });
+        const oldH = parseFloat(wrapper.style.height) || 0;
+        const newAspect = vp1.height / vp1.width;
+        const newW = Math.round(fitWidth * currentZoom);
+        const newH = Math.round(newW * newAspect);
+        if (Math.abs(oldH - newH) > 2) {
+          wrapper.style.height = newH + 'px';
+          if (pageNum < currentPage) {
+            scrollContainer.scrollTop += (newH - oldH);
+          }
+        }
+      }
+
+      const dpr = window.devicePixelRatio || 1;
+      const scaleInfo = (typeof PdfUtil !== 'undefined')
+        ? PdfUtil.calculatePageScale({
+            cssWidth: fitWidth,
+            dpr,
+            zoom: currentZoom,
+            viewportWidth: vp1.width,
+            viewportHeight: vp1.height,
+          })
+        : {
+            renderScale: (fitWidth / vp1.width) * Math.min(dpr, 3),
+            cssWidth: fitWidth,
+            cssHeight: fitWidth * (vp1.height / vp1.width),
+            canvasWidth: Math.floor(fitWidth * Math.min(dpr, 3)),
+            canvasHeight: Math.floor(fitWidth * (vp1.height / vp1.width) * Math.min(dpr, 3)),
+          };
+
+      const viewport = page.getViewport({ scale: scaleInfo.renderScale });
+
+      const canvas = document.createElement('canvas');
+      canvas.className = 'pdf-page-canvas';
+      canvas.width = scaleInfo.canvasWidth;
+      canvas.height = scaleInfo.canvasHeight;
+      canvas.style.width = `${Math.round(scaleInfo.cssWidth)}px`;
+      canvas.style.height = `${Math.round(scaleInfo.cssHeight)}px`;
+      wrapper.style.width = `${Math.round(scaleInfo.cssWidth)}px`;
+      wrapper.style.height = `${Math.round(scaleInfo.cssHeight)}px`;
+
+      const ctx = canvas.getContext('2d', { alpha: false });
+      wrapper.innerHTML = '';
+      wrapper.appendChild(canvas);
+
+      const renderTask = page.render({ canvasContext: ctx, viewport });
+      activeRenderTask = renderTask;
+      renderedCanvases.set(pageNum, { canvas, renderTask });
+
+      await renderTask.promise;
+    } catch (err) {
+      if (err?.name === 'RenderingCancelledException') {
+        renderedCanvases.delete(pageNum);
+      } else {
+        renderedCanvases.delete(pageNum);
+        wrapper.innerHTML = `<div class="pdf-page-stub">Error rendering page ${pageNum}</div>`;
+      }
+    } finally {
+      activeRenderTask = null;
+      isRendering = false;
+      processRenderQueue();
+    }
+  }
+
+  function queuePages(pages) {
+    for (const p of pages) {
+      if (p >= 1 && p <= numPages && !renderedCanvases.has(p) && !renderQueue.includes(p)) {
+        renderQueue.push(p);
+      }
+    }
+    processRenderQueue();
+  }
+
+  const renderObserver = new IntersectionObserver((entries) => {
+    const toQueue = [];
     for (const entry of entries) {
       if (entry.isIntersecting) {
-        const pageNum = parseInt(entry.target.dataset.pageNum, 10);
-        pageIndicator.textContent = `${pageNum} / ${numPages}`;
-        renderPage(pageNum, entry.target);
+        const p = parseInt(entry.target.dataset.pageNum, 10);
+        toQueue.push(p);
+      }
+    }
+    if (toQueue.length > 0) {
+      queuePages(toQueue);
+    }
+  }, {
+    root: scrollContainer,
+    rootMargin: '100% 0px',
+    threshold: 0,
+  });
+
+  const currentObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) {
+        const p = parseInt(entry.target.dataset.pageNum, 10);
+        currentPage = p;
+        pageIndicator.textContent = `${currentPage} / ${numPages}`;
+        pruneOffscreenPages(currentPage);
       }
     }
   }, {
     root: scrollContainer,
-    rootMargin: '200px 0px',
-    threshold: 0.1,
+    threshold: 0.5,
   });
 
-  pageWrappers.forEach((w) => pageObserver.observe(w));
+  pageWrappers.forEach((w) => {
+    renderObserver.observe(w);
+    currentObserver.observe(w);
+  });
+
+  let resizeTimer = null;
+  function onResize() {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (!dlg.open) return;
+      const currentWrapper = pageWrappers[currentPage - 1];
+      const relOffset = (currentWrapper && currentWrapper.offsetHeight > 0)
+        ? (scrollContainer.scrollTop - currentWrapper.offsetTop) / currentWrapper.offsetHeight
+        : 0;
+
+      fitWidth = getFitWidth();
+      for (let p = 1; p <= numPages; p++) {
+        const w = pageWrappers[p - 1];
+        const aspect = pageDimensions.has(p)
+          ? pageDimensions.get(p).height / pageDimensions.get(p).width
+          : defaultAspectRatio;
+        const newW = Math.round(fitWidth * currentZoom);
+        const newH = Math.round(newW * aspect);
+        w.style.width = newW + 'px';
+        w.style.height = newH + 'px';
+      }
+
+      if (currentWrapper) {
+        scrollContainer.scrollTop = currentWrapper.offsetTop + (relOffset * currentWrapper.offsetHeight);
+      }
+
+      if (activeRenderTask) {
+        try { activeRenderTask.cancel(); } catch {}
+        activeRenderTask = null;
+      }
+      renderedCanvases.forEach((item) => {
+        if (item.canvas) { item.canvas.width = 0; item.canvas.height = 0; item.canvas.remove(); }
+      });
+      renderedCanvases.clear();
+      renderQueue = [];
+
+      if (typeof PdfUtil !== 'undefined') {
+        const win = PdfUtil.getRenderWindow(currentPage, numPages, 2, 4);
+        queuePages(win.renderPages);
+      } else {
+        queuePages([currentPage]);
+      }
+    }, 100);
+  }
+
+  window.addEventListener('resize', onResize);
+
+  dlg.addEventListener('close', () => {
+    window.removeEventListener('resize', onResize);
+    renderObserver.disconnect();
+    currentObserver.disconnect();
+  });
 }
 
 const openPdfViewer = openPdfReader;

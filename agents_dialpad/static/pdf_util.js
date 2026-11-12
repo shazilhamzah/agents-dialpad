@@ -1,0 +1,191 @@
+'use strict';
+
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) {
+    module.exports = factory();
+  } else {
+    root.PdfUtil = factory();
+  }
+})(typeof self !== 'undefined' ? self : this, function () {
+  const MAX_CANVAS_PIXELS = 12000000;
+
+  /**
+   * Calculate render and CSS scale for a PDF page, clamping render scale so canvas
+   * pixel budget stays under MAX_CANVAS_PIXELS (12M px).
+   */
+  function calculatePageScale({ cssWidth, dpr = 1, zoom = 1, viewportWidth, viewportHeight }) {
+    if (!viewportWidth || !viewportHeight || !cssWidth) {
+      return {
+        cssScale: 1,
+        renderScale: 1,
+        cssWidth: viewportWidth || 0,
+        cssHeight: viewportHeight || 0,
+        canvasWidth: 0,
+        canvasHeight: 0,
+        clamped: false,
+        pixelCount: 0,
+      };
+    }
+    const clampedDpr = Math.min(Math.max(dpr, 1), 3);
+    const fitScale = cssWidth / viewportWidth;
+    const cssScale = fitScale * zoom;
+    let renderScale = cssScale * clampedDpr;
+
+    const unconstrainedPixels = (viewportWidth * renderScale) * (viewportHeight * renderScale);
+    let clamped = false;
+    if (unconstrainedPixels > MAX_CANVAS_PIXELS) {
+      renderScale = Math.sqrt(MAX_CANVAS_PIXELS / (viewportWidth * viewportHeight));
+      clamped = true;
+    }
+
+    const canvasWidth = Math.floor(viewportWidth * renderScale);
+    const canvasHeight = Math.floor(viewportHeight * renderScale);
+
+    return {
+      cssScale,
+      renderScale,
+      cssWidth: viewportWidth * cssScale,
+      cssHeight: viewportHeight * cssScale,
+      canvasWidth,
+      canvasHeight,
+      clamped,
+      pixelCount: canvasWidth * canvasHeight,
+    };
+  }
+
+  /**
+   * Determine which pages to render and which to retain/release.
+   * Render window: [currentPage - renderRadius, currentPage + renderRadius]
+   * Retain window: [currentPage - releaseRadius, currentPage + releaseRadius]
+   */
+  function getRenderWindow(currentPage, totalPages, renderRadius = 2, releaseRadius = 4) {
+    if (totalPages <= 0) {
+      return {
+        renderPages: [],
+        retainPages: [],
+        renderStart: 0,
+        renderEnd: 0,
+        retainStart: 0,
+        retainEnd: 0,
+        shouldRender: () => false,
+        shouldRetain: () => false,
+        shouldRelease: () => true,
+      };
+    }
+    const validCurrent = Math.max(1, Math.min(totalPages, currentPage || 1));
+    const renderStart = Math.max(1, validCurrent - renderRadius);
+    const renderEnd = Math.min(totalPages, validCurrent + renderRadius);
+    const retainStart = Math.max(1, validCurrent - releaseRadius);
+    const retainEnd = Math.min(totalPages, validCurrent + releaseRadius);
+
+    const renderPages = [];
+    for (let p = renderStart; p <= renderEnd; p++) renderPages.push(p);
+
+    const retainPages = [];
+    for (let p = retainStart; p <= retainEnd; p++) retainPages.push(p);
+
+    return {
+      renderPages,
+      retainPages,
+      renderStart,
+      renderEnd,
+      retainStart,
+      retainEnd,
+      shouldRender: (p) => p >= renderStart && p <= renderEnd,
+      shouldRetain: (p) => p >= retainStart && p <= retainEnd,
+      shouldRelease: (p) => p < retainStart || p > retainEnd,
+    };
+  }
+
+  /**
+   * Prune position map to the newest maxEntries by timestamp t.
+   */
+  function prunePositionMap(map, maxEntries = 50) {
+    if (!map || typeof map !== 'object') return {};
+    const entries = Object.entries(map);
+    if (entries.length <= maxEntries) return { ...map };
+
+    entries.sort((a, b) => {
+      const ta = (a[1] && typeof a[1].t === 'number') ? a[1].t : 0;
+      const tb = (b[1] && typeof b[1].t === 'number') ? b[1].t : 0;
+      return tb - ta;
+    });
+
+    const pruned = {};
+    for (let i = 0; i < maxEntries; i++) {
+      const [k, v] = entries[i];
+      pruned[k] = v;
+    }
+    return pruned;
+  }
+
+  /**
+   * Only http:, https:, and mailto: links are allowed.
+   * Everything else (javascript:, data:, file:, etc.) is rejected.
+   */
+  function filterLinkUrl(url) {
+    if (!url || typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    if (!trimmed) return null;
+
+    try {
+      // In browser or Node, check protocol
+      // Handle protocol-relative //example.com by disallowing unless explicitly http/https/mailto
+      if (/^https?:\/\//i.test(trimmed) || /^mailto:/i.test(trimmed)) {
+        return trimmed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Flatten recursive PDF outline tree into depth-first list with level.
+   */
+  function flattenOutline(outline, level = 0) {
+    if (!Array.isArray(outline)) return [];
+    const flat = [];
+    for (const item of outline) {
+      if (!item) continue;
+      flat.push({
+        title: item.title || '',
+        dest: item.dest || null,
+        url: item.url || null,
+        level,
+        count: item.count || 0,
+      });
+      if (Array.isArray(item.items) && item.items.length > 0) {
+        flat.push(...flattenOutline(item.items, level + 1));
+      }
+    }
+    return flat;
+  }
+
+  /**
+   * Find all occurrences of query in text (case-insensitive).
+   */
+  function findMatchesInText(text, query) {
+    if (!text || !query || typeof text !== 'string' || typeof query !== 'string') return [];
+    const q = query.toLowerCase();
+    const t = text.toLowerCase();
+    if (!q) return [];
+    const matches = [];
+    let pos = 0;
+    while ((pos = t.indexOf(q, pos)) !== -1) {
+      matches.push({ start: pos, end: pos + q.length });
+      pos += 1;
+    }
+    return matches;
+  }
+
+  return {
+    MAX_CANVAS_PIXELS,
+    calculatePageScale,
+    getRenderWindow,
+    prunePositionMap,
+    filterLinkUrl,
+    flattenOutline,
+    findMatchesInText,
+  };
+});
