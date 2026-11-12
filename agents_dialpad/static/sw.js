@@ -1,11 +1,11 @@
 // Minimal service worker: makes the app installable and lets the shell open offline.
 // API calls are never cached.
-const CACHE = 'agents-dialpad-shell-v19';
+const CACHE = 'agents-dialpad-shell-v20';
 const PDFJS_CACHE = 'pdfjs-4.10.38-r3';
 const SHELL = ['/', '/style.css', '/markdown.js', '/files_util.js', '/render_util.js', '/gestures.js', '/pdf_util.js', '/app.js', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/logo-mark.svg', '/logo-lockup.svg', '/favicon.ico', '/launch-1290x2796-dark.png', '/launch-1290x2796-light.png', '/launch-2796x1290-dark.png', '/launch-2796x1290-light.png', '/launch-1179x2556-dark.png', '/launch-1179x2556-light.png', '/launch-2556x1179-dark.png', '/launch-2556x1179-light.png'];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   const allowed = [CACHE, PDFJS_CACHE];
@@ -52,7 +52,7 @@ self.addEventListener('fetch', (e) => {
   e.respondWith(
     caches.open(CACHE).then(async (cache) => {
       const cached = await cache.match(e.request);
-      const fetchPromise = fetch(e.request).then((resp) => {
+      const fetchPromise = fetch(e.request, { cache: 'no-cache' }).then((resp) => {
         if (resp && resp.status === 200) {
           cache.put(e.request, resp.clone());
         }

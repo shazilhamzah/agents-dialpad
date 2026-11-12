@@ -2213,3 +2213,11 @@ def test_pdfjs_modules_served_as_javascript(env):
         r = client.get(path)
         assert r.status_code == 200
         assert r.headers.get("content-type", "").split(";")[0] in ("text/javascript", "application/javascript")
+
+
+def test_ui_files_are_revalidated(env):
+    client, _ = env()
+    for path in ("/app.js", "/style.css", "/vendor/pdfjs/pdf.min.mjs"):
+        r = client.get(path)
+        assert r.status_code == 200
+        assert r.headers.get("cache-control") == "no-cache"

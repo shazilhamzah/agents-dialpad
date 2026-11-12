@@ -4818,4 +4818,16 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+if ('serviceWorker' in navigator) {
+  // When an updated service worker takes over, reload once so the new UI files are used
+  // right away instead of on the next launch. Skipped on the very first install.
+  const hadController = !!navigator.serviceWorker.controller;
+  let reloadedForUpdate = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloadedForUpdate) return;
+    if (document.querySelector('dialog[open]') || (cur && cur.live)) return;   // never yank an open viewer or a live reply
+    reloadedForUpdate = true;
+    location.reload();
+  });
+  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
+}

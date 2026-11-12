@@ -1226,9 +1226,8 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
     class StaticWithCacheControl(StaticFiles):
         async def get_response(self, path: str, scope) -> Response:
             resp = await super().get_response(path, scope)
-            p = path.strip("/. ")
-            if p in ("", "index.html", "sw.js", "manifest.webmanifest"):
-                resp.headers["Cache-Control"] = "no-cache"
+            # Revalidate every UI file (cheap 304 via ETag), so phones never run stale code.
+            resp.headers["Cache-Control"] = "no-cache"
             return resp
 
     static_app = GZipMiddleware(StaticWithCacheControl(directory=config.STATIC, html=True), minimum_size=1024)
