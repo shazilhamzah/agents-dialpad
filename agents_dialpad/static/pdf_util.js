@@ -179,6 +179,89 @@
     return matches;
   }
 
+  /**
+   * Extract full page text and character mapping from PDF text items.
+   */
+  function extractPageText(items) {
+    if (!Array.isArray(items)) return { text: '', charMap: [] };
+    let fullText = '';
+    const charMap = [];
+
+    for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
+      const it = items[itemIdx];
+      const s = it?.str || '';
+      for (let cIdx = 0; cIdx < s.length; cIdx++) {
+        charMap.push({ itemIndex: itemIdx, charIndex: cIdx });
+        fullText += s[cIdx];
+      }
+      if (it?.hasEOL) {
+        charMap.push({ itemIndex: itemIdx, charIndex: s.length });
+        fullText += '\n';
+      } else if (itemIdx < items.length - 1 && !s.endsWith(' ')) {
+        charMap.push({ itemIndex: itemIdx, charIndex: s.length });
+        fullText += ' ';
+      }
+    }
+    return { text: fullText, charMap };
+  }
+
+  /**
+   * Find matches in page items, returning item-level ranges for highlighting.
+   */
+  function findMatchesInPage(items, query) {
+    if (!items || !query) return [];
+    const { text, charMap } = extractPageText(items);
+    const rawMatches = findMatchesInText(text, query);
+    const results = [];
+
+    for (const rm of rawMatches) {
+      if (rm.start >= charMap.length || rm.end > charMap.length) continue;
+      const startInfo = charMap[rm.start];
+      const endInfo = charMap[rm.end - 1];
+      if (!startInfo || !endInfo) continue;
+
+      results.push({
+        start: rm.start,
+        end: rm.end,
+        startItem: startInfo.itemIndex,
+        startChar: startInfo.charIndex,
+        endItem: endInfo.itemIndex,
+        endChar: endInfo.charIndex + 1,
+      });
+    }
+    return results;
+  }
+
+  /**
+   * Find matches across pre-extracted pages, capping at maxMatches (default 2000).
+   */
+  function searchDocument(pagesTextMap, query, maxMatches = 2000) {
+    if (!query) return { total: 0, capped: false, matches: [] };
+    const results = [];
+    let count = 0;
+    let capped = false;
+
+    for (const [pageNumStr, items] of Object.entries(pagesTextMap)) {
+      const pageNum = parseInt(pageNumStr, 10);
+      const pageHits = findMatchesInPage(items, query);
+      for (const hit of pageHits) {
+        count++;
+        if (count > maxMatches) {
+          capped = true;
+          break;
+        }
+        results.push({ page: pageNum, ...hit });
+      }
+      if (capped) break;
+    }
+
+    return {
+      total: count > maxMatches ? maxMatches : count,
+      capped,
+      matches: results,
+    };
+  }
+
   return {
     MAX_CANVAS_PIXELS,
     calculatePageScale,
@@ -187,5 +270,8 @@
     filterLinkUrl,
     flattenOutline,
     findMatchesInText,
+    extractPageText,
+    findMatchesInPage,
+    searchDocument,
   };
 });

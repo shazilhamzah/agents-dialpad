@@ -168,3 +168,31 @@ test('findMatchesInText finds case-insensitive matches', () => {
   assert.deepEqual(PdfUtil.findMatchesInText('', 'test'), []);
   assert.deepEqual(PdfUtil.findMatchesInText('test', ''), []);
 });
+
+test('findMatchesInPage matches across text items and spaces', () => {
+  const items = [
+    { str: 'Hello' },
+    { str: 'World!' },
+  ];
+  // full text is 'Hello World!'
+  const matches = PdfUtil.findMatchesInPage(items, 'lo wo');
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].startItem, 0);
+  assert.equal(matches[0].startChar, 3); // 'l' in 'Hello'
+  assert.equal(matches[0].endItem, 1);
+  assert.equal(matches[0].endChar, 2); // after 'o' in 'World'
+});
+
+test('searchDocument caps matches at 2000', () => {
+  // Page with 10 matches per page
+  const items = [{ str: 'test test test test test test test test test test' }];
+  const map = {};
+  for (let p = 1; p <= 250; p++) {
+    map[p] = items;
+  }
+  // 250 * 10 = 2500 matches
+  const result = PdfUtil.searchDocument(map, 'test', 2000);
+  assert.equal(result.total, 2000);
+  assert.equal(result.capped, true);
+  assert.equal(result.matches.length, 2000);
+});

@@ -1423,6 +1423,66 @@ mark.search-match.current {
   margin-bottom: 8px;
   font-weight: 500;
 }
+/* PDF.js TextLayer & search styles */
+.textLayer {
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: hidden;
+  opacity: 1;
+  line-height: 1;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.textLayer span,
+.textLayer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.textLayer ::selection {
+  background: var(--accent);
+  color: transparent;
+}
+.textLayer mark.pdf-hit {
+  background: rgba(250, 204, 21, 0.45);
+  color: transparent;
+  border-radius: 2px;
+}
+.textLayer mark.pdf-hit.current {
+  background: rgba(245, 158, 11, 0.75);
+  outline: 2px solid var(--accent);
+}
+.pdf-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  z-index: 5;
+}
+.pdf-search-bar input {
+  flex: 1;
+  font-size: 16px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--surface-2);
+  color: var(--text);
+}
+.pdf-search-count {
+  font-size: 0.8125rem;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .pdf-page-wrapper {
   position: relative;
   background: #ffffff;
