@@ -1108,6 +1108,7 @@ dialog.viewer::backdrop {
   dialog.viewer {
     inset: 0;
     width: 100%;
+    max-width: 100%;   /* the UA default (100% - 2em - 6px) leaves a strip of the page showing */
     height: var(--vh, 100dvh);
     max-height: none;
     border-radius: 0;

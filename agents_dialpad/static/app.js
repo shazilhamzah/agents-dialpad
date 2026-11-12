@@ -2454,6 +2454,21 @@ async function openImageViewer(project, path, meta) {
 }
 
 let pdfjsModule = null;
+// The ?v= suffix gives a fresh URL, so a copy cached by an older service worker
+// (served with the wrong content type) can never be reused.
+const PDFJS_V = '4.10.38-r2';
+let pdfjsLoading = null;
+function loadPdfjs() {
+  if (pdfjsModule) return Promise.resolve(pdfjsModule);
+  if (!pdfjsLoading) {
+    pdfjsLoading = import(`/vendor/pdfjs/pdf.min.mjs?v=${PDFJS_V}`).then((m) => {
+      m.GlobalWorkerOptions.workerSrc = `/vendor/pdfjs/pdf.worker.min.mjs?v=${PDFJS_V}`;
+      pdfjsModule = m;
+      return m;
+    }).catch((e) => { pdfjsLoading = null; throw e; });
+  }
+  return pdfjsLoading;
+}
 const PDF_PREVIEW_MAX = 50 * 1024 * 1024;
 
 async function openPdfReader(project, path, meta) {
@@ -2763,10 +2778,7 @@ async function openPdfReader(project, path, meta) {
 
   // Load Document: Range First, Single Fallback to arrayBuffer()
   try {
-    if (!pdfjsModule) {
-      pdfjsModule = await import('/vendor/pdfjs/pdf.min.mjs');
-      pdfjsModule.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
-    }
+    await loadPdfjs();
 
     const fileUrl = `/api/projects/${encodeURIComponent(project)}/files/content?path=${encodeURIComponent(path)}&download=0`;
     let loadedDoc = null;
@@ -2837,9 +2849,11 @@ async function openPdfReader(project, path, meta) {
     pdfDoc = loadedDoc;
   } catch (err) {
     if (abortCtrl.signal.aborted || !dlg.open) return;
+    console.error('PDF load failed', err);
     dlg.close();
     openFileMetadata(project, path, meta);
-    toast("Couldn't display this PDF; use Download");
+    const why = err && err.message ? ` (${String(err.message).slice(0, 80)})` : '';
+    toast(`Couldn't display this PDF${why}; use Download`);
     return;
   }
 
@@ -4173,12 +4187,7 @@ async function openFiles(initialPath) {
   let curPath = initialPath !== undefined ? initialPath : (state.fileDirs[project] || '');
 
   if (!pdfjsModule) {
-    const prefetch = () => {
-      import('/vendor/pdfjs/pdf.min.mjs').then((m) => {
-        pdfjsModule = m;
-        pdfjsModule.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs';
-      }).catch(() => {});
-    };
+    const prefetch = () => { loadPdfjs().catch(() => {}); };
     if (typeof requestIdleCallback !== 'undefined') requestIdleCallback(prefetch);
     else setTimeout(prefetch, 50);
   }
