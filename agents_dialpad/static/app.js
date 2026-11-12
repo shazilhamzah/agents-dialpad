@@ -1528,20 +1528,21 @@ function createChatView(chat, els) {
 
       const split = splitLiveEvents(this.live.events, this.renderedEvents);
 
-      // Render completed blocks into permanent DOM children
+      // Completed blocks go before the pending block, so order stays right and the pending block stays last
+      const stalePending = container.querySelector('.live-pending');
       for (const b of split.completedBlocks) {
         const div = document.createElement('div');
         div.className = 'live-block';
         if (b.kind === 'text') {
           div.innerHTML = Markdown.render(b.text);
         } else if (b.kind === 'tool') {
-          div.innerHTML = assistantHTML([b.useEvent, b.resultEvent], true);
+          div.innerHTML = assistantHTML([b.useEvent, b.resultEvent], true, true);
         } else if (b.kind === 'approval') {
-          div.innerHTML = assistantHTML([b.approvalEvent, b.resultEvent], true);
+          div.innerHTML = assistantHTML([b.approvalEvent, b.resultEvent], true, true);
         } else if (b.kind === 'error' || b.kind === 'done') {
-          div.innerHTML = assistantHTML([b.event], true);
+          div.innerHTML = assistantHTML([b.event], true, true);
         }
-        container.appendChild(div);
+        container.insertBefore(div, stalePending);
       }
       this.renderedEvents = split.renderedIndex;
 
@@ -1564,11 +1565,20 @@ function createChatView(chat, els) {
             pendingEl.textContent = split.pending.text;
           }
         } else if (split.pending.kind === 'tool') {
-          pendingEl.innerHTML = assistantHTML([split.pending.useEvent], true);
+          pendingEl.innerHTML = assistantHTML([split.pending.useEvent], true, true);
         } else if (split.pending.kind === 'approval') {
-          pendingEl.innerHTML = assistantHTML([split.pending.approvalEvent], true);
+          pendingEl.innerHTML = assistantHTML([split.pending.approvalEvent], true, true);
         }
       }
+
+      // One spinner for the whole live reply, always last
+      let spin = container.querySelector(':scope > .live-working');
+      if (!spin) {
+        spin = document.createElement('div');
+        spin.className = 'status live-working';
+        spin.innerHTML = '<span class="spin" aria-hidden="true"></span>';
+      }
+      container.appendChild(spin);
     },
 
     scheduleRender() {
@@ -4372,7 +4382,7 @@ function toolArg(input) {
     || (Object.keys(input).length ? JSON.stringify(input) : '');
 }
 
-function assistantHTML(events, live) {
+function assistantHTML(events, live, noSpinner) {
   const blocks = [], toolById = {}, approvalById = {};
   let foot = '', denials = [];
   for (const ev of events) {
@@ -4521,7 +4531,7 @@ function assistantHTML(events, live) {
     const preHtml = (b.result && b.result.text) ? `<pre>${esc(b.result.text)}</pre>` : '';
     return `<details class="tool" data-id="${esc(b.id)}"${state.openTools.has(b.id) ? ' open' : ''}><summary>${head}</summary>${preHtml}</details>`;
   }).join('');
-  if (live) {
+  if (live && !noSpinner) {
     html += '<div class="status live-working"><span class="spin" aria-hidden="true"></span></div>';
   }
   if (!live && !html) html = '<p class="foot">No output.</p>';
