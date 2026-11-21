@@ -169,6 +169,32 @@ test('findMatchesInText finds case-insensitive matches', () => {
   assert.deepEqual(PdfUtil.findMatchesInText('test', ''), []);
 });
 
+test('findMatchesInText is non-overlapping and Unicode-safe (NFKC + İ)', () => {
+  // Non-overlapping
+  const nonOverlap = PdfUtil.findMatchesInText('aaaa', 'aa');
+  assert.equal(nonOverlap.length, 2);
+  assert.deepEqual(nonOverlap[0], { start: 0, end: 2 });
+  assert.deepEqual(nonOverlap[1], { start: 2, end: 4 });
+
+  // Ligature ﬁ (U+FB01) -> fi
+  const ligText = 'The ﬁle and ﬁlm';
+  const ligHits = PdfUtil.findMatchesInText(ligText, 'file');
+  assert.equal(ligHits.length, 1);
+  assert.equal(ligText.slice(ligHits[0].start, ligHits[0].end), 'ﬁle');
+
+  // Turkish capital I with dot İ (U+0130) expands on toLowerCase()
+  const turkText = 'Visit İstanbul today';
+  const turkHits = PdfUtil.findMatchesInText(turkText, 'İSTANBUL');
+  assert.equal(turkHits.length, 1);
+  assert.equal(turkText.slice(turkHits[0].start, turkHits[0].end), 'İstanbul');
+
+  // Accented text
+  const accText = 'Café résumé';
+  const accHits = PdfUtil.findMatchesInText(accText, 'café');
+  assert.equal(accHits.length, 1);
+  assert.equal(accText.slice(accHits[0].start, accHits[0].end), 'Café');
+});
+
 test('findMatchesInPage matches across text items and spaces', () => {
   const items = [
     { str: 'Hello' },

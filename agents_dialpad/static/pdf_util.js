@@ -163,18 +163,45 @@
   }
 
   /**
-   * Find all occurrences of query in text (case-insensitive).
+   * Normalize string per code point with NFKC + lowercase, returning normalized string
+   * and mapping arrays from normalized code-unit index to original start/end indices.
+   */
+  function normalizeWithMap(str) {
+    let norm = '';
+    const origStart = [];
+    const origEnd = [];
+    for (let i = 0; i < str.length; ) {
+      const cp = str.codePointAt(i);
+      const ch = String.fromCodePoint(cp);
+      const step = ch.length;
+      const n = ch.normalize('NFKC').toLowerCase();
+      for (let k = 0; k < n.length; k++) {
+        origStart.push(i);
+        origEnd.push(i + step);
+      }
+      norm += n;
+      i += step;
+    }
+    return { norm, origStart, origEnd };
+  }
+
+  /**
+   * Find all non-overlapping occurrences of query in text (NFKC-normalized, case-insensitive).
    */
   function findMatchesInText(text, query) {
     if (!text || !query || typeof text !== 'string' || typeof query !== 'string') return [];
-    const q = query.toLowerCase();
-    const t = text.toLowerCase();
+    const q = query.normalize('NFKC').toLowerCase();
     if (!q) return [];
+    const { norm: t, origStart, origEnd } = normalizeWithMap(text);
     const matches = [];
     let pos = 0;
     while ((pos = t.indexOf(q, pos)) !== -1) {
-      matches.push({ start: pos, end: pos + q.length });
-      pos += 1;
+      const endNorm = pos + q.length;
+      matches.push({
+        start: origStart[pos],
+        end: origEnd[endNorm - 1],
+      });
+      pos += q.length;
     }
     return matches;
   }

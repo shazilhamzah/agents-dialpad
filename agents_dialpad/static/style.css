@@ -1509,6 +1509,28 @@ dialog.viewer.pdf-reader-dlg.dark-pages .pdf-page-canvas {
   margin-bottom: 8px;
   font-weight: 500;
 }
+.pdf-zoom-chip {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(15, 23, 42, 0.85);
+  color: #fff;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 20;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+.pdf-zoom-chip.visible {
+  opacity: 1;
+}
+dialog.sheet.dark-pages .pdf-thumb-canvas-box canvas {
+  filter: invert(0.88) hue-rotate(180deg);
+}
 /* PDF.js TextLayer & search styles */
 .textLayer {
   position: absolute;

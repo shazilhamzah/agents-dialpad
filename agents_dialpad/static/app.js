@@ -3139,7 +3139,20 @@ async function openImageViewer(project, path, meta) {
   moreBtn.innerHTML = icon('more');
   moreBtn.onclick = (e) => {
     openMenu(e.currentTarget, [
-      { icon: 'download', label: 'Download / Share', run: () => saveFile(project, path, meta.name, moreBtn) },
+      {
+        icon: 'download',
+        label: 'Download / Share',
+        run: async () => {
+          if (pdfDoc) {
+            try {
+              const bytes = await pdfDoc.getData();
+              await deliverBlob(new Blob([bytes], { type: 'application/pdf' }), meta.name);
+              return;
+            } catch {}
+          }
+          return saveFile(project, path, meta.name, moreBtn);
+        },
+      },
       { icon: 'copy', label: 'Copy path', run: async () => { await copyText(path); toast('Path copied'); } },
     ]);
   };
@@ -3196,7 +3209,7 @@ async function openImageViewer(project, path, meta) {
 let pdfjsModule = null;
 // The ?v= suffix gives a fresh URL, so a copy cached by an older service worker
 // (served with the wrong content type) can never be reused.
-const PDFJS_V = '4.10.38-r2';
+const PDFJS_V = '4.10.38-r4';
 let pdfjsLoading = null;
 function loadPdfjs() {
   if (pdfjsModule) return Promise.resolve(pdfjsModule);
@@ -3375,9 +3388,42 @@ async function openPdfReader(project, path, meta) {
 
   body.appendChild(toolbar);
 
+  const zoomChip = document.createElement('div');
+  zoomChip.className = 'pdf-zoom-chip';
+  body.appendChild(zoomChip);
+  let zoomChipTimer = null;
+  function showZoomChip(z) {
+    zoomChip.textContent = `${Math.round(z * 100)}%`;
+    zoomChip.classList.add('visible');
+    clearTimeout(zoomChipTimer);
+    zoomChipTimer = setTimeout(() => zoomChip.classList.remove('visible'), 1000);
+  }
+
+  let fitMode = 'width';
   zoomOutBtn.onclick = () => applyZoom(currentZoom / 1.25);
   zoomInBtn.onclick = () => applyZoom(currentZoom * 1.25);
-  fitBtn.onclick = () => applyZoom(1.0);
+  fitBtn.onclick = () => {
+    if (fitMode === 'width') {
+      fitMode = 'page';
+      fitBtn.textContent = 'Fit W';
+      fitBtn.setAttribute('aria-label', 'Fit width');
+      const dim = pageDimensions.get(currentPage) || pageDimensions.get(1);
+      const availW = scrollContainer.clientWidth ? Math.max(100, scrollContainer.clientWidth - 24) : fitWidth;
+      const availH = scrollContainer.clientHeight ? Math.max(100, scrollContainer.clientHeight - 24) : 600;
+      if (dim) {
+        const fitPageScale = Math.min(availW / dim.width, availH / dim.height);
+        const fitWidthScale = fitWidth / dim.width;
+        applyZoom(fitPageScale / fitWidthScale);
+      } else {
+        applyZoom(1.0);
+      }
+    } else {
+      fitMode = 'width';
+      fitBtn.textContent = 'Fit';
+      fitBtn.setAttribute('aria-label', 'Fit page');
+      applyZoom(1.0);
+    }
+  };
 
   let isDarkPages = false;
   try {
@@ -3401,7 +3447,20 @@ async function openPdfReader(project, path, meta) {
 
   moreBtn.onclick = (e) => {
     openMenu(e.currentTarget, [
-      { icon: 'download', label: 'Download / Share', run: () => saveFile(project, path, meta.name, moreBtn) },
+      {
+        icon: 'download',
+        label: 'Download / Share',
+        run: async () => {
+          if (pdfDoc) {
+            try {
+              const bytes = await pdfDoc.getData();
+              await deliverBlob(new Blob([bytes], { type: 'application/pdf' }), meta.name);
+              return;
+            } catch {}
+          }
+          return saveFile(project, path, meta.name, moreBtn);
+        },
+      },
       { icon: 'copy', label: 'Copy path', run: async () => { await copyText(path); toast('Path copied'); } },
       {
         icon: 'file',
@@ -3555,7 +3614,9 @@ async function openPdfReader(project, path, meta) {
         disableAutoFetch: true,
         disableStream: false,
         isEvalSupported: false,
-        cMapPacked: false,
+        standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+        cMapUrl: '/vendor/pdfjs/cmaps/',
+        cMapPacked: true,
         disableFontFace: true,
       });
       activeLoadingTask = loadingTask;
@@ -3602,7 +3663,9 @@ async function openPdfReader(project, path, meta) {
       const fallbackTask = pdfjsModule.getDocument({
         data: arrayBuffer,
         isEvalSupported: false,
-        cMapPacked: false,
+        standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+        cMapUrl: '/vendor/pdfjs/cmaps/',
+        cMapPacked: true,
         disableFontFace: true,
       });
       activeLoadingTask = fallbackTask;
@@ -3628,7 +3691,20 @@ async function openPdfReader(project, path, meta) {
   const numPages = pdfDoc.numPages;
   let currentPage = 1;
   let currentZoom = 1.0;
-  pageIndicator.textContent = `1 / ${numPages}`;
+  let pageLabels = null;
+  try {
+    pageLabels = await pdfDoc.getPageLabels();
+  } catch {}
+  if (!dlg.open || abortCtrl.signal.aborted) return;
+
+  function formatPageLabel(p) {
+    const lbl = pageLabels && pageLabels[p - 1];
+    if (lbl && lbl !== String(p)) {
+      return `${lbl} (${p} / ${numPages})`;
+    }
+    return `${p} / ${numPages}`;
+  }
+  pageIndicator.textContent = formatPageLabel(1);
 
   const fileKey = `${project}/${path}`;
   let initialPage = 1;
@@ -3678,7 +3754,7 @@ async function openPdfReader(project, path, meta) {
   function scrollToPage(p, behavior = 'smooth') {
     const validP = Math.max(1, Math.min(numPages, p));
     currentPage = validP;
-    pageIndicator.textContent = `${currentPage} / ${numPages}`;
+    pageIndicator.textContent = formatPageLabel(currentPage);
     savePosition(currentPage);
     const wrapper = pageWrappers[validP - 1];
     if (wrapper) {
@@ -3689,9 +3765,9 @@ async function openPdfReader(project, path, meta) {
   pageIndicator.onclick = () => {
     const html = `
       <h2>Go to page</h2>
-      <p class="lede">Enter page number (1–${numPages})</p>
+      <p class="lede">Enter page number (1–${numPages})${pageLabels ? ' or label' : ''}</p>
       <form class="pdf-jump-form" onsubmit="return false;">
-        <input type="text" inputmode="numeric" pattern="[0-9]*" class="pdf-jump-input" value="${currentPage}" style="width: 100%; font-size: 16px; margin-bottom: 12px;" />
+        <input type="text" class="pdf-jump-input" value="${currentPage}" style="width: 100%; font-size: 16px; margin-bottom: 12px;" />
         <div class="actions">
           <button type="button" class="btn secondary btn-cancel">Cancel</button>
           <button type="submit" class="btn primary btn-go">Go</button>
@@ -3705,9 +3781,19 @@ async function openPdfReader(project, path, meta) {
 
     cancelBtn.onclick = () => jumpDlg.close();
     form.onsubmit = () => {
-      const val = parseInt(input.value, 10);
-      if (!isNaN(val) && val >= 1 && val <= numPages) {
-        scrollToPage(val);
+      const rawVal = input.value.trim();
+      let target = null;
+      if (pageLabels && rawVal) {
+        const lower = rawVal.toLowerCase();
+        const idx = pageLabels.findIndex((l) => l && l.toLowerCase() === lower);
+        if (idx !== -1) target = idx + 1;
+      }
+      if (target === null) {
+        const val = parseInt(rawVal, 10);
+        if (!isNaN(val) && val >= 1 && val <= numPages) target = val;
+      }
+      if (target !== null) {
+        scrollToPage(target);
       }
       jumpDlg.close();
     };
@@ -3752,7 +3838,10 @@ async function openPdfReader(project, path, meta) {
     scrubberTrack.classList.add('dragging');
   });
 
-  function onScrubMove(clientY) {
+  let scrubRaf = 0;
+  let pendingScrubY = 0;
+
+  function onScrubMove(clientY, doScroll = true) {
     const rect = scrubberTrack.getBoundingClientRect();
     const trackH = rect.height - 44;
     const relY = Math.max(0, Math.min(trackH, clientY - rect.top - 22));
@@ -3762,7 +3851,7 @@ async function openPdfReader(project, path, meta) {
     const scrubPage = Math.max(1, Math.min(numPages, Math.round(ratio * (numPages - 1)) + 1));
     scrubberBubble.textContent = `Page ${scrubPage}`;
 
-    if (numPages <= 300) {
+    if (doScroll && numPages <= 300) {
       scrollToPage(scrubPage, 'auto');
     }
     return scrubPage;
@@ -3770,7 +3859,13 @@ async function openPdfReader(project, path, meta) {
 
   scrubberThumb.addEventListener('pointermove', (e) => {
     if (!isScrubbing) return;
-    onScrubMove(e.clientY);
+    pendingScrubY = e.clientY;
+    if (scrubRaf) return;
+    scrubRaf = requestAnimationFrame(() => {
+      scrubRaf = 0;
+      if (!isScrubbing) return;
+      onScrubMove(pendingScrubY, true);
+    });
   });
 
   scrubberThumb.addEventListener('pointerup', (e) => {
@@ -3828,43 +3923,27 @@ async function openPdfReader(project, path, meta) {
   }
 
   thumbsBtn.onclick = () => {
-    let gridHtml = '<div class="pdf-thumbs-grid">';
-    for (let p = 1; p <= numPages; p++) {
-      const isCur = (p === currentPage);
-      gridHtml += `
-        <div class="pdf-thumb-card${isCur ? ' current' : ''}" data-page="${p}">
-          <div class="pdf-thumb-canvas-box" data-page="${p}">
-            <span class="pdf-thumb-label">Page ${p}</span>
-          </div>
-          <span class="pdf-thumb-label">${p}</span>
-        </div>
-      `;
-    }
-    gridHtml += '</div>';
-
-    const thumbsDlg = openSheet(`<h2>Thumbnails</h2>${gridHtml}`, 'Thumbnails');
+    const thumbsDlg = openSheet('<h2>Thumbnails</h2><div class="pdf-thumbs-grid"></div>', 'Thumbnails');
     thumbsDlg.classList.add('wide');
-
-    const curCard = $(`.pdf-thumb-card[data-page="${currentPage}"]`, thumbsDlg);
-    if (curCard) curCard.scrollIntoView({ block: 'center' });
-
-    $$('.pdf-thumb-card', thumbsDlg).forEach((card) => {
-      card.onclick = () => {
-        const p = parseInt(card.dataset.page, 10);
-        thumbsDlg.close();
-        scrollToPage(p);
-      };
-    });
+    if (isDarkPages) thumbsDlg.classList.add('dark-pages');
 
     const gridEl = $('.pdf-thumbs-grid', thumbsDlg);
-    const thumbBoxes = $$('.pdf-thumb-canvas-box', thumbsDlg);
+    const activeThumbTasks = new Set();
+    const thumbQueue = [];
+    const queuedThumbSet = new Set();
+    let activeThumbWorkers = 0;
+    let thumbsClosed = false;
 
     const thumbObserver = new IntersectionObserver((entries) => {
       for (const entry of entries) {
         if (entry.isIntersecting) {
           const p = parseInt(entry.target.dataset.page, 10);
           thumbObserver.unobserve(entry.target);
-          renderThumbnail(p, entry.target);
+          if (!queuedThumbSet.has(p)) {
+            queuedThumbSet.add(p);
+            thumbQueue.push({ pageNum: p, box: entry.target });
+            drainThumbQueue();
+          }
         }
       }
     }, {
@@ -3872,26 +3951,97 @@ async function openPdfReader(project, path, meta) {
       rootMargin: '100px 0px',
     });
 
-    thumbBoxes.forEach((b) => thumbObserver.observe(b));
-    thumbsDlg.addEventListener('close', () => thumbObserver.disconnect());
+    function drainThumbQueue() {
+      while (!thumbsClosed && activeThumbWorkers < 2 && thumbQueue.length > 0) {
+        const job = thumbQueue.shift();
+        activeThumbWorkers++;
+        renderThumbnail(job.pageNum, job.box).finally(() => {
+          activeThumbWorkers--;
+          drainThumbQueue();
+        });
+      }
+    }
 
     async function renderThumbnail(pageNum, box) {
+      if (thumbsClosed || !pdfDoc) return;
       try {
         const pg = await pdfDoc.getPage(pageNum);
+        if (thumbsClosed) return;
         const vp1 = pg.getViewport({ scale: 1 });
-        const targetW = 120;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const targetW = 120 * dpr;
         const scale = targetW / vp1.width;
         const vp = pg.getViewport({ scale });
 
         const canvas = document.createElement('canvas');
         canvas.width = Math.floor(vp.width);
         canvas.height = Math.floor(vp.height);
+        canvas.style.width = '100%';
+        canvas.style.height = 'auto';
         const ctx = canvas.getContext('2d');
-        await pg.render({ canvasContext: ctx, viewport: vp }).promise;
+        const task = pg.render({ canvasContext: ctx, viewport: vp });
+        activeThumbTasks.add(task);
+        try {
+          await task.promise;
+        } finally {
+          activeThumbTasks.delete(task);
+        }
+        if (thumbsClosed) {
+          canvas.width = 0;
+          canvas.height = 0;
+          return;
+        }
         box.innerHTML = '';
         box.appendChild(canvas);
       } catch {}
     }
+
+    let nextBuildPage = 1;
+    function buildBatch() {
+      if (thumbsClosed) return;
+      const frag = document.createDocumentFragment();
+      const end = Math.min(numPages, nextBuildPage + 99);
+      for (let p = nextBuildPage; p <= end; p++) {
+        const card = document.createElement('div');
+        card.className = `pdf-thumb-card${p === currentPage ? ' current' : ''}`;
+        card.dataset.page = String(p);
+        card.innerHTML = `
+          <div class="pdf-thumb-canvas-box" data-page="${p}">
+            <span class="pdf-thumb-label">Page ${p}</span>
+          </div>
+          <span class="pdf-thumb-label">${p}</span>
+        `;
+        card.onclick = () => {
+          thumbsDlg.close();
+          scrollToPage(p);
+        };
+        const box = $('.pdf-thumb-canvas-box', card);
+        thumbObserver.observe(box);
+        frag.appendChild(card);
+      }
+      gridEl.appendChild(frag);
+      if (nextBuildPage <= currentPage && currentPage <= end) {
+        const curCard = $(`.pdf-thumb-card[data-page="${currentPage}"]`, gridEl);
+        if (curCard) curCard.scrollIntoView({ block: 'center' });
+      }
+      nextBuildPage = end + 1;
+      if (nextBuildPage <= numPages) {
+        requestAnimationFrame(buildBatch);
+      }
+    }
+    buildBatch();
+
+    thumbsDlg.addEventListener('close', () => {
+      thumbsClosed = true;
+      thumbObserver.disconnect();
+      thumbQueue.length = 0;
+      activeThumbTasks.forEach((t) => { try { t.cancel(); } catch {} });
+      activeThumbTasks.clear();
+      thumbsDlg.querySelectorAll('canvas').forEach((c) => {
+        c.width = 0;
+        c.height = 0;
+      });
+    });
   };
 
   const page1 = await pdfDoc.getPage(1);
@@ -3939,42 +4089,79 @@ async function openPdfReader(project, path, meta) {
     pageWrappers.push(wrapper);
   }
 
-  let renderQueue = [];
+  const renderQueue = new Set();
   let isRendering = false;
+  let activeRenderPage = 0;
+  let handlingLockRecovery = false;
+  const MAX_LIVE_CANVASES = 7;
+
+  function releasePage(p) {
+    const item = renderedCanvases.get(p);
+    if (!item) return;
+    if (item.renderTask) {
+      try { item.renderTask.cancel(); } catch {}
+    }
+    if (item.page) {
+      try { item.page.cleanup(); } catch {}
+    }
+    if (item.canvas) {
+      item.canvas.width = 0;
+      item.canvas.height = 0;
+      item.canvas.remove();
+    }
+    renderedCanvases.delete(p);
+    renderedTextLayers.delete(p);
+    const w = pageWrappers[p - 1];
+    if (w && !w.querySelector('.pdf-page-stub')) {
+      w.innerHTML = `<div class="pdf-page-stub">Page ${p}</div>`;
+    }
+  }
 
   function pruneOffscreenPages(curr) {
     if (typeof PdfUtil === 'undefined') return;
-    const win = PdfUtil.getRenderWindow(curr, numPages, 2, 4);
-    for (const [p, item] of renderedCanvases.entries()) {
+    const relRadius = currentZoom > 2 ? 3 : 4;
+    const win = PdfUtil.getRenderWindow(curr, numPages, 2, relRadius);
+    if (activeRenderTask && activeRenderPage && win.shouldRelease(activeRenderPage)) {
+      try { activeRenderTask.cancel(); } catch {}
+    }
+    for (const p of [...renderedCanvases.keys()]) {
       if (win.shouldRelease(p)) {
-        if (item.renderTask) {
-          try { item.renderTask.cancel(); } catch {}
-        }
-        if (item.canvas) {
-          item.canvas.width = 0;
-          item.canvas.height = 0;
-          item.canvas.remove();
-        }
-        renderedCanvases.delete(p);
-        renderedTextLayers.delete(p);
-        const w = pageWrappers[p - 1];
-        if (w && !w.querySelector('.pdf-page-stub')) {
-          w.innerHTML = `<div class="pdf-page-stub">Page ${p}</div>`;
-        }
+        releasePage(p);
+      }
+    }
+    if (renderedCanvases.size > MAX_LIVE_CANVASES) {
+      const byDist = [...renderedCanvases.keys()].sort((a, b) => Math.abs(b - curr) - Math.abs(a - curr));
+      while (renderedCanvases.size > MAX_LIVE_CANVASES && byDist.length > 0) {
+        releasePage(byDist.shift());
       }
     }
   }
 
   async function processRenderQueue() {
-    if (isRendering || renderQueue.length === 0 || !dlg.open) return;
-    const pageNum = renderQueue.shift();
-    if (renderedCanvases.has(pageNum)) {
-      return processRenderQueue();
+    if (isRendering || renderQueue.size === 0 || !dlg.open) return;
+    const relRadius = currentZoom > 2 ? 3 : 4;
+    const win = (typeof PdfUtil !== 'undefined') ? PdfUtil.getRenderWindow(currentPage, numPages, 2, relRadius) : null;
+    let bestPage = null;
+    let bestDist = Infinity;
+    for (const p of [...renderQueue]) {
+      if (renderedCanvases.has(p) || (win && !win.shouldRender(p))) {
+        renderQueue.delete(p);
+        continue;
+      }
+      const d = Math.abs(p - currentPage);
+      if (d < bestDist) {
+        bestDist = d;
+        bestPage = p;
+      }
     }
+    if (bestPage === null) return;
+    renderQueue.delete(bestPage);
+    const pageNum = bestPage;
     const wrapper = pageWrappers[pageNum - 1];
     if (!wrapper) return processRenderQueue();
 
     isRendering = true;
+    activeRenderPage = pageNum;
     try {
       const page = await pdfDoc.getPage(pageNum);
       const vp1 = page.getViewport({ scale: 1 });
@@ -4040,7 +4227,8 @@ async function openPdfReader(project, path, meta) {
       });
       wrapper.querySelectorAll('.pdf-page-stub, .textLayer, .pdf-link-overlay').forEach((el) => el.remove());
       wrapper.appendChild(canvas);
-      renderedCanvases.set(pageNum, { canvas, renderTask });
+      renderedCanvases.set(pageNum, { canvas, renderTask, page });
+      pruneOffscreenPages(currentPage);
 
       const textViewport = page.getViewport({ scale: scaleInfo.cssScale });
 
@@ -4133,10 +4321,27 @@ async function openPdfReader(project, path, meta) {
         renderedCanvases.delete(pageNum);
       } else {
         renderedCanvases.delete(pageNum);
-        wrapper.innerHTML = `<div class="pdf-page-stub">Error rendering page ${pageNum}</div>`;
+        const status = err?.status;
+        const msg = String(err?.message || '');
+        if ((status === 423 || status === 401 || /\b(423|401)\b|locked/i.test(msg)) && !handlingLockRecovery) {
+          handlingLockRecovery = true;
+          wrapper.innerHTML = `<div class="pdf-page-stub">Unlock to keep reading</div>`;
+          savePosition(currentPage);
+          if (typeof promptUnlock === 'function') {
+            promptUnlock().then((ok) => {
+              if (ok && dlg.open) {
+                dlg.close();
+                openPdfReader(project, path, meta);
+              }
+            }).catch(() => {});
+          }
+        } else {
+          wrapper.innerHTML = `<div class="pdf-page-stub">Error rendering page ${pageNum}</div>`;
+        }
       }
     } finally {
       activeRenderTask = null;
+      activeRenderPage = 0;
       isRendering = false;
       processRenderQueue();
     }
@@ -4144,8 +4349,8 @@ async function openPdfReader(project, path, meta) {
 
   function queuePages(pages) {
     for (const p of pages) {
-      if (p >= 1 && p <= numPages && !renderedCanvases.has(p) && !renderQueue.includes(p)) {
-        renderQueue.push(p);
+      if (p >= 1 && p <= numPages && !renderedCanvases.has(p)) {
+        renderQueue.add(p);
       }
     }
     processRenderQueue();
@@ -4211,7 +4416,7 @@ async function openPdfReader(project, path, meta) {
         : currentPage;
       if (newPage !== currentPage) {
         currentPage = newPage;
-        pageIndicator.textContent = `${currentPage} / ${numPages}`;
+        pageIndicator.textContent = formatPageLabel(currentPage);
         pruneOffscreenPages(currentPage);
       }
     });
@@ -4225,7 +4430,7 @@ async function openPdfReader(project, path, meta) {
       const w = pageWrappers[initialPage - 1];
       if (w) {
         currentPage = initialPage;
-        pageIndicator.textContent = `${currentPage} / ${numPages}`;
+        pageIndicator.textContent = formatPageLabel(currentPage);
         scrollContainer.scrollTop = w.offsetTop + initialOffsetInPage * w.offsetHeight;
       }
       if (initialPage > 1) {
@@ -4265,7 +4470,7 @@ async function openPdfReader(project, path, meta) {
     });
     renderedCanvases.clear();
     renderedTextLayers.clear();
-    renderQueue = [];
+    renderQueue.clear();
   }
 
   function onResize() {
@@ -4306,6 +4511,7 @@ async function openPdfReader(project, path, meta) {
     const oldZoom = currentZoom;
     const ratio = targetZoom / oldZoom;
     currentZoom = targetZoom;
+    showZoomChip(currentZoom);
 
     const rect = scrollContainer.getBoundingClientRect();
     const anchor = anchorPoint || { x: rect.width / 2, y: rect.height / 2 };
@@ -4480,12 +4686,6 @@ async function openPdfReader(project, path, meta) {
         mark.textContent = matchText;
         span.appendChild(mark);
         if (after) span.appendChild(document.createTextNode(after));
-
-        if (isCur) {
-          setTimeout(() => {
-            mark.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
-          }, 50);
-        }
       }
     });
   }
@@ -4520,6 +4720,7 @@ async function openPdfReader(project, path, meta) {
 
     for (let p = 1; p <= numPages; p++) {
       if (signal.aborted || !dlg.open) return;
+      searchCountEl.textContent = `Searching… ${p}/${numPages}`;
       if (!cachedTextContent.has(p)) {
         try {
           const pg = await pdfDoc.getPage(p);
@@ -4788,7 +4989,20 @@ async function openTextViewer(project, path, meta) {
     moreBtn.innerHTML = icon('more');
     moreBtn.onclick = (e) => {
       openMenu(e.currentTarget, [
-        { icon: 'download', label: 'Download / Share', run: () => saveFile(project, path, meta.name, moreBtn) },
+        {
+        icon: 'download',
+        label: 'Download / Share',
+        run: async () => {
+          if (pdfDoc) {
+            try {
+              const bytes = await pdfDoc.getData();
+              await deliverBlob(new Blob([bytes], { type: 'application/pdf' }), meta.name);
+              return;
+            } catch {}
+          }
+          return saveFile(project, path, meta.name, moreBtn);
+        },
+      },
         { icon: 'copy', label: 'Copy path', run: async () => { await copyText(path); toast('Path copied'); } },
         { icon: 'copy', label: 'Copy contents', run: async () => { await copyText(rawText); toast('Contents copied'); } },
       ]);

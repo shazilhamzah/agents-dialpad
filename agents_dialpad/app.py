@@ -31,6 +31,8 @@ from . import applock, cloud, config, desk, devices, export, files, gitview, pai
 # Windows can map .mjs to text/plain, so set it explicitly.
 mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("application/octet-stream", ".bcmap")
+mimetypes.add_type("application/octet-stream", ".pfb")
 from .keepawake import KeepAwake
 from .providers import PLANNED, PROVIDERS
 from .runs import RunManager
