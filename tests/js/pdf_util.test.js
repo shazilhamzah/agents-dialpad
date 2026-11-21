@@ -196,3 +196,40 @@ test('searchDocument caps matches at 2000', () => {
   assert.equal(result.capped, true);
   assert.equal(result.matches.length, 2000);
 });
+
+test('zoomAnchor accounts for page offsets and ratio', () => {
+  const res = PdfUtil.zoomAnchor({
+    pageTop: 1000,
+    pageLeft: 0,
+    pointInPageX: 100,
+    pointInPageY: 200,
+    ratio: 2,
+    anchorX: 150,
+    anchorY: 300,
+  });
+  assert.equal(res.scrollLeft, 50);
+  assert.equal(res.scrollTop, 1100);
+
+  const clamped = PdfUtil.zoomAnchor({
+    pageTop: 10,
+    pageLeft: 0,
+    pointInPageX: 10,
+    pointInPageY: 10,
+    ratio: 0.5,
+    anchorX: 200,
+    anchorY: 200,
+  });
+  assert.equal(clamped.scrollLeft, 0);
+  assert.equal(clamped.scrollTop, 0);
+});
+
+test('pageAtOffset finds page via binary search', () => {
+  const offsets = [12, 824, 1636, 2448, 3260];
+  assert.equal(PdfUtil.pageAtOffset(offsets, 0), 1);
+  assert.equal(PdfUtil.pageAtOffset(offsets, 12), 1);
+  assert.equal(PdfUtil.pageAtOffset(offsets, 500), 1);
+  assert.equal(PdfUtil.pageAtOffset(offsets, 824), 2);
+  assert.equal(PdfUtil.pageAtOffset(offsets, 2000), 3);
+  assert.equal(PdfUtil.pageAtOffset(offsets, 5000), 5);
+  assert.equal(PdfUtil.pageAtOffset([], 100), 1);
+});

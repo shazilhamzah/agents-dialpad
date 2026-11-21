@@ -1487,9 +1487,10 @@ dialog.viewer.pdf-reader-dlg.dark-pages .pdf-page-canvas {
 .pdf-pages {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: safe center;
   gap: 12px;
   padding: 12px 0 max(24px, var(--sa-b));
+  width: max-content;
   min-width: 100%;
 }
 .pdf-toolbar {

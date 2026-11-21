@@ -58,6 +58,7 @@ project uses [semantic versioning](https://semver.org/) (0.x means the interface
 - `app.create_app()` builds an independent app, which is what lets the tests run many isolated apps.
 
 ### Fixed
+- **PDF reader correctness (H2):** Fixed text layer `--scale-factor`, full `getTextContent()` caching (`{items, styles}`), link overlay CSS-pixel coordinates, `safe center` zoomed horizontal scrolling with `zoomAnchor` offset math, `pageAtOffset` scroll-center page tracking, `offsetInPage` + zoom position restore, cleanup of `loadingTask` and listeners on early close, password-cancel without re-prompting, and off-DOM canvas swap to prevent blank flashes on zoom/resize.
 - **Security fixes (H1):** `changes/diff` and `changes/revert` now enforce `files.resolve` (denylist, data dir, `.git`) and respect `file_viewer`; `POST /api/cloud/deallocate` requires owner token; extended `DENY_GLOBS` and added `DENY_DIRS` (`.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`); atomic upload naming avoids overwrite races, blocks `overwrite=1` during active runs, uses non-blocking writes, hides and sweeps stale `.dialpad-upload-*.part` files, maps FS errors to 4xx, and clamps `file_upload_max_mb`.
 - App lock: with the lock on, adding another passkey now needs an unlock too. Before, a stolen access token could register its own passkey and get an unlock session.
 - App lock: allowed WebAuthn origins no longer come from the request's `Host` header.

@@ -262,6 +262,34 @@
     };
   }
 
+  /**
+   * Compute scrollLeft/scrollTop after zoom so the point under (anchorX, anchorY) stays anchored.
+   */
+  function zoomAnchor({ pageTop, pageLeft, pointInPageX, pointInPageY, ratio, anchorX, anchorY }) {
+    return {
+      scrollLeft: Math.max(0, pageLeft + pointInPageX * ratio - anchorX),
+      scrollTop: Math.max(0, pageTop + pointInPageY * ratio - anchorY),
+    };
+  }
+
+  /**
+   * Return 1-based page number whose wrapper offsetTop contains y (binary search over sorted offsets).
+   */
+  function pageAtOffset(offsets, y) {
+    if (!Array.isArray(offsets) || offsets.length === 0) return 1;
+    let lo = 0;
+    let hi = offsets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (offsets[mid] <= y) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo + 1;
+  }
+
   return {
     MAX_CANVAS_PIXELS,
     calculatePageScale,
@@ -273,5 +301,7 @@
     extractPageText,
     findMatchesInPage,
     searchDocument,
+    zoomAnchor,
+    pageAtOffset,
   };
 });
