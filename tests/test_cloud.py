@@ -74,6 +74,14 @@ def test_deallocate_needs_token(env, monkeypatch):
     assert client.post("/api/cloud/deallocate").status_code == 401
 
 
+def test_deallocate_is_owner_only(env, monkeypatch):
+    monkeypatch.setattr(cloud, "deallocate", lambda c: pytest.fail("must not deallocate"))
+    client, h = env(vm=VM)
+    dev = client.post("/api/devices", headers=h, json={"name": "Phone"}).json()
+    h_dev = {"Authorization": "Bearer " + dev["url"].split("#token=")[1]}
+    assert client.post("/api/cloud/deallocate", headers=h_dev).status_code == 403
+
+
 def test_deallocate_without_identity_is_refused(env, monkeypatch):
     monkeypatch.setattr(cloud, "deallocate", lambda c: pytest.fail("must not deallocate"))
     client, h = env(vm={**VM, "can_deallocate": False})

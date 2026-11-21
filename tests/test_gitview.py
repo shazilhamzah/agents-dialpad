@@ -181,3 +181,54 @@ def test_revert_refuses_folders_and_globs(tmp_path):
         asyncio.run(gitview.revert(tmp_path, "src/*.txt"))
     assert (tmp_path / "src" / "a.txt").read_text(encoding="utf-8") == "a changed\n"
     assert (tmp_path / "src" / "b.txt").read_text(encoding="utf-8") == "b changed\n"
+
+
+def test_changes_diff_respects_denylist_and_file_viewer(tmp_path, monkeypatch):
+    import json
+    from fastapi.testclient import TestClient
+    from agents_dialpad import config
+    from agents_dialpad.app import create_app
+
+    data = tmp_path / "data"
+    data.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    run_git(ws, "init")
+    (ws / ".env").write_text("SECRET=123\n", encoding="utf-8")
+    (ws / "id_rsa").write_text("PRIVATE\n", encoding="utf-8")
+    (ws / "notes.txt").write_text("hello\n", encoding="utf-8")
+
+    monkeypatch.setattr(config, "DATA", data)
+    monkeypatch.delenv("AG_TOKEN", raising=False)
+    (data / "config.json").write_text(json.dumps({"projects": {"workspace": str(ws)}}), encoding="utf-8")
+    cfg, tok = config.load()
+    client = TestClient(create_app(cfg, tok))
+    h = {"Authorization": "Bearer " + tok}
+
+    # No commits yet: everything is untracked, but secrets and .git must still be 404
+    assert client.get("/api/projects/workspace/changes/diff", params={"path": ".env"}, headers=h).status_code == 404
+    assert client.get("/api/projects/workspace/changes/diff", params={"path": "id_rsa"}, headers=h).status_code == 404
+    assert client.get("/api/projects/workspace/changes/diff", params={"path": ".git/config"}, headers=h).status_code == 404
+
+    r = client.get("/api/projects/workspace/changes/diff", params={"path": "notes.txt"}, headers=h)
+    assert r.status_code == 200
+    assert "+hello" in r.json()["diff"]
+
+    # Commit tracked.txt then delete it: deleted tracked file diff still works
+    (ws / "tracked.txt").write_text("line1\n", encoding="utf-8")
+    run_git(ws, "add", "tracked.txt")
+    run_git(ws, "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-m", "add tracked")
+    (ws / "tracked.txt").unlink()
+    r_del = client.get("/api/projects/workspace/changes/diff", params={"path": "tracked.txt"}, headers=h)
+    assert r_del.status_code == 200
+    assert "-line1" in r_del.json()["diff"]
+
+    # file_viewer=False hides untracked file contents
+    (data / "config.json").write_text(
+        json.dumps({"projects": {"workspace": str(ws)}, "file_viewer": False}), encoding="utf-8"
+    )
+    cfg2, tok2 = config.load()
+    client2 = TestClient(create_app(cfg2, tok2))
+    r2 = client2.get("/api/projects/workspace/changes/diff", params={"path": "notes.txt"}, headers={"Authorization": "Bearer " + tok2})
+    assert r2.status_code == 200
+    assert r2.json() == {"path": "notes.txt", "kind": "untracked", "diff": "", "truncated": False}

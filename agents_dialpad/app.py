@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import errno
 import hashlib
 import json
 import logging
@@ -10,6 +11,7 @@ import mimetypes
 import re
 import os
 import secrets
+import shutil
 import time
 from datetime import datetime, timezone
 from urllib.parse import quote
@@ -293,6 +295,10 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
     async def lifespan(app_instance: FastAPI):
         loop_holder[0] = asyncio.get_running_loop()
         app_instance.state.loop = loop_holder[0]
+        await asyncio.to_thread(
+            files.sweep_stale_uploads,
+            [Path(p) for p in cfg["projects"].values()],
+        )
         task = asyncio.create_task(scheduler_loop())
         try:
             yield
@@ -414,7 +420,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             "disabled_agents": list(cfg.get("disabled_agents", [])),
             "file_viewer": bool(cfg.get("file_viewer", True)),
             "file_upload": bool(cfg.get("file_viewer", True) and cfg.get("file_upload", True)),
-            "file_upload_max_mb": int(cfg.get("file_upload_max_mb", 200)),
+            "file_upload_max_mb": config._int_cfg(cfg.get("file_upload_max_mb"), 200, 1, 2048),
         }
 
     @api.get("/pair")
@@ -651,8 +657,15 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
     async def get_project_diff(project: str, path: str = Query(...)):
         check_project_or_refresh(project, 404)
         root = Path(cfg["projects"][project])
+        deny = tuple(cfg.get("file_viewer_deny", ()))
         try:
-            return await gitview.diff(root, path)
+            files.resolve(root, path, data_dir=config.DATA, extra_deny=deny, must_exist=False)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        except FileNotFoundError:
+            raise HTTPException(404, "File not found") from None
+        try:
+            return await gitview.diff(root, path, allow_untracked_content=bool(cfg.get("file_viewer", True)))
         except ValueError as e:
             raise HTTPException(400, str(e))
         except FileNotFoundError:
@@ -666,6 +679,13 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         if runs.active_in_project(project):
             raise HTTPException(409, "An agent is working in this project; wait for it to finish")
         root = Path(cfg["projects"][project])
+        deny = tuple(cfg.get("file_viewer_deny", ()))
+        try:
+            files.resolve(root, body.path, data_dir=config.DATA, extra_deny=deny, must_exist=False)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        except FileNotFoundError:
+            raise HTTPException(404, "File not found") from None
         try:
             await gitview.revert(root, body.path)
             return {"ok": True}
@@ -706,6 +726,31 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             raise HTTPException(400, "That is not a folder")
         return root, folder, deny
 
+    def _claim_upload_dest(tmp: Path, folder: Path, clean: str) -> Path:
+        """Atomically claim a unique destination path from tmp without overwriting."""
+        stem, ext = os.path.splitext(clean)
+        if stem.startswith(".") and not ext:
+            stem, ext = clean, ""
+        candidates = [folder / clean] + [folder / f"{stem} ({n}){ext}" for n in range(2, 1001)]
+        for cand in candidates:
+            try:
+                os.link(tmp, cand)
+                return cand
+            except FileExistsError:
+                continue
+            except PermissionError:
+                raise
+            except OSError as e:
+                if e.errno == errno.ENAMETOOLONG:
+                    raise
+                try:
+                    with open(cand, "xb") as out_f, open(tmp, "rb") as in_f:
+                        shutil.copyfileobj(in_f, out_f)
+                    return cand
+                except FileExistsError:
+                    continue
+        raise ValueError("Too many files with that name")
+
     @api.put("/projects/{project}/files/upload")
     async def upload_project_file(
         project: str,
@@ -716,7 +761,9 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
     ):
         """Stream one file from the phone into a project folder. An existing file is kept unless overwrite=1."""
         root, folder, deny = writable_folder(project, path)
-        limit = int(cfg.get("file_upload_max_mb", files.MAX_UPLOAD // (1024 * 1024))) * 1024 * 1024
+        if overwrite and runs.active_in_project(project):
+            raise HTTPException(409, "An agent is working in this project")
+        limit = config._int_cfg(cfg.get("file_upload_max_mb"), 200, 1, 2048) * 1024 * 1024
         too_big = f"That file is larger than {limit // (1024 * 1024)} MB"
         try:
             clean = files.clean_entry_name(name, deny)
@@ -731,12 +778,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         dest = folder / clean
         if dest.is_dir():
             raise HTTPException(409, "A folder with that name already exists here")
-        if not overwrite:
-            try:
-                dest = files.unique_child(folder, clean)
-            except ValueError as e:
-                raise HTTPException(409, str(e)) from None
-        tmp = folder / f".{clean}.{secrets.token_hex(4)}.part"
+        tmp = folder / f".dialpad-upload-{secrets.token_hex(6)}.part"
         size = 0
         try:
             with open(tmp, "xb") as fh:
@@ -744,8 +786,21 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
                     size += len(chunk)
                     if size > limit:
                         raise HTTPException(413, too_big)
-                    fh.write(chunk)
-            os.replace(tmp, dest)
+                    await asyncio.to_thread(fh.write, chunk)
+            if overwrite:
+                await asyncio.to_thread(os.replace, tmp, dest)
+            else:
+                dest = await asyncio.to_thread(_claim_upload_dest, tmp, folder, clean)
+        except PermissionError:
+            raise HTTPException(403, "Permission denied") from None
+        except FileExistsError:
+            raise HTTPException(409, "Something with that name already exists here") from None
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from None
+        except OSError as e:
+            if e.errno == errno.ENAMETOOLONG:
+                raise HTTPException(400, "Name is too long") from None
+            raise
         finally:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
@@ -761,7 +816,16 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         dest = folder / clean
         if dest.exists():
             raise HTTPException(409, "Something with that name already exists here")
-        dest.mkdir()
+        try:
+            dest.mkdir()
+        except PermissionError:
+            raise HTTPException(403, "Permission denied") from None
+        except FileExistsError:
+            raise HTTPException(409, "Something with that name already exists here") from None
+        except OSError as e:
+            if e.errno == errno.ENAMETOOLONG:
+                raise HTTPException(400, "Name is too long") from None
+            raise
         return {"name": clean, "path": files.rel_to(root, dest)}
 
     @api.get("/projects/{project}/files")
@@ -1263,7 +1327,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         return {"run_id": run.id}
 
     @api.post("/cloud/deallocate")
-    async def cloud_deallocate():
+    async def cloud_deallocate(_who: str = Depends(owner_only)):
         """Stop running replies, then ask Azure to deallocate the VM this server runs on."""
         c = await asyncio.to_thread(cloud.info) if cloud_on else None
         if not c:

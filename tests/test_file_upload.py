@@ -120,3 +120,61 @@ def test_mkdir(env):
 def test_unique_child_handles_dotfiles(tmp_path: Path):
     (tmp_path / ".bashrc").write_text("")
     assert files.unique_child(tmp_path, ".bashrc").name == ".bashrc (2)"
+
+
+def test_upload_overwrite_blocked_when_agent_active(env, monkeypatch):
+    client, h, ws = env()
+    (ws / "docs" / "a.txt").write_text("old")
+    monkeypatch.setattr("agents_dialpad.runs.RunManager.active_in_project", lambda self, p: True)
+    r = put(client, h, "docs", "a.txt", b"new", overwrite=1)
+    assert r.status_code == 409
+    assert (ws / "docs" / "a.txt").read_text() == "old"
+
+
+def test_upload_list_dir_hides_part_and_sweeps_stale_on_startup(tmp_path, monkeypatch):
+    import os, time
+    monkeypatch.setattr(config, "DATA", tmp_path / "data")
+    monkeypatch.delenv("AG_TOKEN", raising=False)
+    (tmp_path / "data").mkdir()
+    ws = tmp_path / "ws"
+    (ws / "docs").mkdir(parents=True)
+    stale = ws / "docs" / ".dialpad-upload-deadbeef.part"
+    fresh = ws / "docs" / ".dialpad-upload-cafebabe.part"
+    stale.write_bytes(b"old")
+    fresh.write_bytes(b"new")
+    old_t = time.time() - 7200
+    os.utime(stale, (old_t, old_t))
+
+    listing = files.list_dir(ws, "docs", data_dir=tmp_path / "data")
+    assert listing["entries"] == []
+
+    (tmp_path / "data" / "config.json").write_text(
+        json.dumps({"projects": {"workspace": str(ws)}}), encoding="utf-8"
+    )
+    cfg, token = config.load()
+    with TestClient(create_app(cfg, token)):
+        assert not stale.exists()
+        assert fresh.exists()
+
+
+def test_upload_max_mb_clamped_and_safe(env):
+    client, h, ws = env(file_upload_max_mb="not-an-int")
+    assert client.get("/api/info", headers=h).json()["file_upload_max_mb"] == 200
+    client2, h2, ws2 = env(file_upload_max_mb=99999)
+    assert client2.get("/api/info", headers=h2).json()["file_upload_max_mb"] == 2048
+    client3, h3, ws3 = env(file_upload_max_mb=0)
+    assert client3.get("/api/info", headers=h3).json()["file_upload_max_mb"] == 1
+
+
+def test_mkdir_dangling_symlink_returns_409(env):
+    client, h, ws = env()
+    (ws / "docs" / "dangling").symlink_to(ws / "docs" / "missing")
+    r = client.post("/api/projects/workspace/files/mkdir", json={"path": "docs", "name": "dangling"}, headers=h)
+    assert r.status_code == 409
+
+
+def test_upload_too_many_utf8_bytes_returns_400(env):
+    client, h, ws = env()
+    long_utf8 = "é" * 150  # 150 chars < 200, but 300 UTF-8 bytes > 255
+    r = put(client, h, "docs", long_utf8)
+    assert r.status_code == 400

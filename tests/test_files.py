@@ -291,3 +291,46 @@ def test_files_content_range_request_and_denied_path(tmp_path: Path, monkeypatch
     assert res_missing.status_code == 404
 
 
+@pytest.mark.parametrize("bad_name", [
+    "id_ecdsa",
+    "id_ecdsa_work",
+    "id_dsa",
+    ".git-credentials",
+    "known_hosts",
+    "authorized_keys",
+    "keystore.jks",
+    "app.keystore",
+    ".htpasswd",
+    "terraform.tfstate",
+    "terraform.tfstate.backup",
+    ".envrc",
+    "kubeconfig",
+])
+def test_extended_deny_globs(tmp_path: Path, bad_name: str):
+    data = tmp_path / "data"
+    data.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / bad_name).write_text("secret", encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        files.resolve(ws, bad_name, data_dir=data)
+
+
+@pytest.mark.parametrize("deny_dir", [".ssh", ".gnupg", ".aws", ".kube", ".docker"])
+def test_deny_dirs_and_allow_despite_deny(tmp_path: Path, deny_dir: str):
+    data = tmp_path / "data"
+    data.mkdir()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / deny_dir).mkdir()
+    (ws / deny_dir / "id_rsa.pub").write_text("pub", encoding="utf-8")
+    (ws / "id_rsa.pub").write_text("pub", encoding="utf-8")
+
+    # *.pub is allowed at root, but denied inside DENY_DIRS
+    assert files.resolve(ws, "id_rsa.pub", data_dir=data) == (ws / "id_rsa.pub").resolve()
+    with pytest.raises(FileNotFoundError):
+        files.resolve(ws, f"{deny_dir}/id_rsa.pub", data_dir=data)
+    listing = files.list_dir(ws, "", data_dir=data)
+    assert all(e["name"] != deny_dir for e in listing["entries"])
+
+

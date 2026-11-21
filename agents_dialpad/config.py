@@ -213,7 +213,7 @@ def load() -> tuple[dict, str]:
     cfg.setdefault("file_viewer", True)
     cfg.setdefault("file_viewer_deny", [])
     cfg.setdefault("file_upload", True)
-    cfg.setdefault("file_upload_max_mb", 200)
+    cfg["file_upload_max_mb"] = _int_cfg(cfg.get("file_upload_max_mb"), 200, 1, 2048)
     cfg.setdefault("cloud_controls", True)
 
     token = os.environ.get("AG_TOKEN") or cfg.get("token")
@@ -229,6 +229,17 @@ def load() -> tuple[dict, str]:
     cfg["_token_source"] = source
     cfg["_data_dir"] = str(DATA)
     return cfg, token
+
+
+def _int_cfg(value: object, default: int, lo: int, hi: int) -> int:
+    """Parse an integer config value safely and clamp it to [lo, hi]."""
+    if isinstance(value, bool):
+        return default
+    try:
+        n = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
 
 
 def rotate_token() -> str:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -13,19 +14,33 @@ MAX_PREVIEW = 50 * 1024 * 1024
 DENY_GLOBS = (
     ".env",
     ".env.*",
+    ".envrc",
     "*.pem",
     "*.key",
     "*.p12",
     "*.pfx",
     "id_rsa*",
     "id_ed25519*",
+    "id_ecdsa*",
+    "id_dsa*",
+    ".git-credentials",
+    "known_hosts",
+    "authorized_keys",
+    "*.jks",
+    "*.keystore",
+    ".htpasswd",
+    "*.tfstate",
+    "*.tfstate.*",
+    "kubeconfig",
     "*.kdbx",
     ".npmrc",
     ".pypirc",
     "credentials*",
     ".netrc",
 )
+DENY_DIRS = (".ssh", ".gnupg", ".aws", ".kube", ".docker")
 ALLOW_DESPITE_DENY = (".env.example", ".env.sample", "*.pub")
+TEMP_UPLOAD_GLOB = ".dialpad-upload-*.part"
 
 RESERVED_NAMES = frozenset({
     "CON",
@@ -211,6 +226,7 @@ def resolve(
     data_dir: Path,
     extra_deny: tuple[str, ...] = (),
     allow_root: bool = False,
+    must_exist: bool = True,
 ) -> Path:
     """Validate a client path and return the real resolved path.
 
@@ -288,14 +304,15 @@ def resolve(
             raise FileNotFoundError("File not found")
 
     rel_to_root = norm_target_path.relative_to(norm_root_path)
-    if any(part.lower() == ".git" for part in rel_to_root.parts):
+    deny_dirs_lower = {d.lower() for d in DENY_DIRS}
+    if any(part.lower() == ".git" or part.lower() in deny_dirs_lower for part in rel_to_root.parts):
         raise FileNotFoundError("File not found")
 
     for part in rel_to_root.parts:
         if is_denied(part, extra_deny):
             raise FileNotFoundError("File not found")
 
-    if not resolved_target.exists():
+    if must_exist and not resolved_target.exists():
         raise FileNotFoundError("File not found")
 
     return resolved_target
@@ -322,10 +339,13 @@ def list_dir(
     file_entries: list[dict[str, Any]] = []
 
     try:
+        deny_dirs_lower = {d.lower() for d in DENY_DIRS}
         with os.scandir(folder) as it:
             for entry in it:
                 name = entry.name
-                if name.lower() == ".git":
+                if name.lower() == ".git" or name.lower() in deny_dirs_lower:
+                    continue
+                if fnmatch.fnmatch(name, TEMP_UPLOAD_GLOB):
                     continue
                 if is_denied(name, extra_deny):
                     continue
@@ -395,7 +415,7 @@ def clean_entry_name(name: str, extra_deny: tuple[str, ...] = ()) -> str:
     clean = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
     if not clean or clean in (".", ".."):
         raise ValueError("Name cannot be empty")
-    if len(clean) > 200:
+    if len(clean) > 200 or len(clean.encode("utf-8")) > 255:
         raise ValueError("Name is too long (200 characters max)")
     if any(ch in _CONTROL for ch in clean) or any(ch in clean for ch in ':*?"<>|'):
         raise ValueError("Name contains characters that are not allowed")
@@ -403,7 +423,7 @@ def clean_entry_name(name: str, extra_deny: tuple[str, ...] = ()) -> str:
         raise ValueError("Name cannot end with a dot")
     if clean.split(".")[0].upper() in RESERVED_NAMES:
         raise ValueError("That name is reserved")
-    if clean.lower() == ".git":
+    if clean.lower() == ".git" or clean.lower() in {d.lower() for d in DENY_DIRS}:
         raise ValueError("That name is reserved")
     if is_denied(clean, extra_deny):
         raise ValueError("Files with that name are hidden from the phone, so they cannot be uploaded")
@@ -427,3 +447,31 @@ def unique_child(folder: Path, name: str) -> Path:
 
 def rel_to(root: Path, target: Path) -> str:
     return target.resolve().relative_to(root.resolve()).as_posix()
+
+
+def sweep_stale_uploads(roots: list[Path], max_age_seconds: int = 3600) -> None:
+    """Best-effort cleanup of stale .dialpad-upload-*.part files in top 3 levels of each root."""
+    cutoff = time.time() - max_age_seconds
+    for root in roots:
+        if not root.is_dir():
+            continue
+        _sweep_dir(root, depth=0, max_depth=2, cutoff=cutoff)
+
+
+def _sweep_dir(folder: Path, *, depth: int, max_depth: int, cutoff: float) -> None:
+    try:
+        with os.scandir(folder) as it:
+            for entry in it:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth < max_depth and entry.name.lower() != ".git":
+                            _sweep_dir(Path(entry.path), depth=depth + 1, max_depth=max_depth, cutoff=cutoff)
+                    elif fnmatch.fnmatch(entry.name, TEMP_UPLOAD_GLOB):
+                        if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                            os.unlink(entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        return

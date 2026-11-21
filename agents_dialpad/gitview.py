@@ -112,7 +112,7 @@ async def status(root: Path) -> dict:
     return {"is_repo": True, "branch": branch, "files": files}
 
 
-async def diff(root: Path, rel: str) -> dict:
+async def diff(root: Path, rel: str, *, allow_untracked_content: bool = True) -> dict:
     """{"path", "kind": "text|binary|too_large|untracked", "diff": str, "truncated": bool}
     Tracked: git diff HEAD -- rel. Untracked: read the file (max MAX_UNTRACKED bytes); a NUL byte in the first 8 KB means
     binary; otherwise build a synthetic diff where every line starts with '+'. Truncate the diff to MAX_DIFF."""
@@ -135,7 +135,7 @@ async def diff(root: Path, rel: str) -> dict:
             is_untracked = True
 
     if is_untracked:
-        if not target.exists() or not target.is_file():
+        if not allow_untracked_content or not target.exists() or not target.is_file():
             return {"path": rel_git, "kind": "untracked", "diff": "", "truncated": False}
         file_size = target.stat().st_size
         if file_size > MAX_UNTRACKED:
