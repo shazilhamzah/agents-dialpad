@@ -51,6 +51,7 @@ project uses [semantic versioning](https://semver.org/) (0.x means the interface
 - Removed: the compare-agents view. Chats created with it remain as normal chats.
 
 ### Changed
+- **Repo hygiene (H0):** Normalized line endings with `.gitattributes`, added `scratch/` to `.gitignore`, and globbed JS unit tests in CI.
 - The Python package is now `agents_dialpad` (was `gateway`); run it with `agents-dialpad` or `python -m agents_dialpad`.
 - Relative project paths in `config.json` are now relative to the data folder.
 - `serve` no longer prints the access token unless it is attached to a terminal (the token no longer lands in log files).
