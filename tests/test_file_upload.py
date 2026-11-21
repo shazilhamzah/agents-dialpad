@@ -178,3 +178,26 @@ def test_upload_too_many_utf8_bytes_returns_400(env):
     long_utf8 = "é" * 150  # 150 chars < 200, but 300 UTF-8 bytes > 255
     r = put(client, h, "docs", long_utf8)
     assert r.status_code == 400
+
+
+def test_upload_overwrite_ask_returns_409_exists(env):
+    client, h, ws = env()
+    (ws / "docs" / "a.txt").write_text("old")
+    r = put(client, h, "docs", "a.txt", b"new", overwrite="ask")
+    assert r.status_code == 409
+    assert r.json()["exists"] is True
+    assert (ws / "docs" / "a.txt").read_text() == "old"
+
+
+def test_delete_chat_upload(env):
+    client, h, ws = env()
+    chat = client.post("/api/chats", json={"provider": "claude", "project": "workspace", "mode": "readonly"}, headers=h).json()
+    cid = chat["id"]
+    up = client.put(f"/api/chats/{cid}/uploads", params={"name": "note.txt"}, content=b"hello", headers=h)
+    assert up.status_code == 200
+    stored = up.json()["name"]
+    d = client.delete(f"/api/chats/{cid}/uploads/{stored}", headers=h)
+    assert d.status_code == 200
+    assert d.json() == {"ok": True}
+    # Second delete is idempotent
+    assert client.delete(f"/api/chats/{cid}/uploads/{stored}", headers=h).status_code == 200

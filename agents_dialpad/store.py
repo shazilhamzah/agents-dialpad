@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -49,7 +50,7 @@ class Store:
 
     def save(self, chat: dict) -> None:
         path = self._path(chat["id"])
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_name(f"{path.name}.{secrets.token_hex(4)}.tmp")
         tmp.write_text(json.dumps(chat), encoding="utf-8")
         os.replace(tmp, path)
 
@@ -135,7 +136,8 @@ class Store:
     def rename_folder(self, project: str, old_name: str, new_name: str, collapse_descendants: bool = False) -> int:
         """Update the folder (and optionally subfolders) on every chat in `project` matching `old_name`."""
         updated = 0
-        prefix = old_name + "/"
+        old_lower = old_name.lower()
+        prefix_lower = old_lower + "/"
         for p in self.dir.glob("*.json"):
             try:
                 c = json.loads(p.read_text(encoding="utf-8"))
@@ -144,11 +146,12 @@ class Store:
             if c.get("project") != project:
                 continue
             cur_folder = c.get("folder") or ""
-            if cur_folder == old_name:
+            cur_lower = cur_folder.lower()
+            if cur_lower == old_lower:
                 c["folder"] = new_name
                 self.save(c)
                 updated += 1
-            elif cur_folder.startswith(prefix):
+            elif cur_lower.startswith(prefix_lower):
                 if collapse_descendants:
                     c["folder"] = new_name
                 else:
@@ -208,7 +211,7 @@ class FolderStore:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
+        tmp = self.path.with_name(f"{self.path.name}.{secrets.token_hex(4)}.tmp")
         tmp.write_text(json.dumps({"projects": self._projects}, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, self.path)
         self._mtime = self._file_mtime()
@@ -313,6 +316,8 @@ class FolderStore:
         if new_clean.lower().startswith(old_clean.lower() + "/"):
             raise ValueError("Cannot move a folder inside itself")
         existing = list(self._projects.get(project, []))
+        if not any(f.lower() == old_clean.lower() for f in existing):
+            raise KeyError(f"Folder '{old_clean}' not found")
         old_prefix = old_clean.lower() + "/"
         kept = [f for f in existing if f.lower() != old_clean.lower() and not f.lower().startswith(old_prefix)]
         if any(f.lower() == new_clean.lower() for f in kept):

@@ -602,6 +602,8 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         try:
             old_clean = FolderStore.normalize_path(body.old_name)
             new_name, folders = folder_store.rename(project, old_clean, body.name)
+        except KeyError as e:
+            raise HTTPException(404, str(e)) from None
         except ValueError as e:
             raise HTTPException(400, str(e)) from None
         moved = store.rename_folder(project, old_clean, new_name, collapse_descendants=False)
@@ -759,11 +761,13 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         request: Request,
         path: str = Query(default="", max_length=1000),
         name: str = Query(..., min_length=1, max_length=200),
-        overwrite: int = Query(default=0),
+        overwrite: str = Query(default="0"),
     ):
         """Stream one file from the phone into a project folder. An existing file is kept unless overwrite=1."""
         root, folder, deny = writable_folder(project, path)
-        if overwrite and runs.active_in_project(project):
+        ov_mode = overwrite.strip().lower()
+        do_overwrite = ov_mode in ("1", "true")
+        if do_overwrite and runs.active_in_project(project):
             raise HTTPException(409, "An agent is working in this project")
         limit = config._int_cfg(cfg.get("file_upload_max_mb"), 200, 1, 2048) * 1024 * 1024
         too_big = f"That file is larger than {limit // (1024 * 1024)} MB"
@@ -780,6 +784,8 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         dest = folder / clean
         if dest.is_dir():
             raise HTTPException(409, "A folder with that name already exists here")
+        if ov_mode == "ask" and dest.exists():
+            return JSONResponse(status_code=409, content={"detail": "File already exists", "exists": True})
         tmp = folder / f".dialpad-upload-{secrets.token_hex(6)}.part"
         size = 0
         try:
@@ -789,7 +795,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
                     if size > limit:
                         raise HTTPException(413, too_big)
                     await asyncio.to_thread(fh.write, chunk)
-            if overwrite:
+            if do_overwrite:
                 await asyncio.to_thread(os.replace, tmp, dest)
             else:
                 dest = await asyncio.to_thread(_claim_upload_dest, tmp, folder, clean)
@@ -831,23 +837,81 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         return {"name": clean, "path": files.rel_to(root, dest)}
 
     @api.get("/projects/{project}/files")
-    async def list_files_endpoint(project: str, path: str = Query(default="")):
+    async def list_files_endpoint(project: str, path: str = Query(default=""), show_hidden: int = Query(default=0)):
         if not cfg.get("file_viewer", True):
             raise HTTPException(404, "File viewer is disabled")
         check_project_or_refresh(project, 404)
         root = Path(cfg["projects"][project])
         try:
-            return await asyncio.to_thread(
+            listing = await asyncio.to_thread(
                 files.list_dir,
                 root,
                 path,
                 data_dir=config.DATA,
                 extra_deny=tuple(cfg.get("file_viewer_deny", ())),
+                show_hidden=bool(show_hidden),
             )
         except ValueError as e:
             raise HTTPException(400, str(e))
         except FileNotFoundError:
             raise HTTPException(404, "Directory not found")
+
+        # Best-effort git status badges (one git status --porcelain=v1 -z call)
+        try:
+            code, out = await gitview.git(root, "status", "--porcelain=v1", "-z", timeout=5)
+            if code == 0 and out:
+                rel_prefix = path.strip("/").replace("\\", "/")
+                if rel_prefix == ".":
+                    rel_prefix = ""
+                if rel_prefix:
+                    rel_prefix += "/"
+                file_badges: dict[str, str] = {}
+                dir_dirty: set[str] = set()
+                items = out.split("\0")
+                idx = 0
+                while idx < len(items):
+                    item = items[idx]
+                    idx += 1
+                    if len(item) < 4:
+                        continue
+                    xy = item[:2]
+                    fpath = item[3:].replace("\\", "/")
+                    if "R" in xy or "C" in xy:
+                        idx += 1
+                    if rel_prefix and not fpath.startswith(rel_prefix):
+                        continue
+                    sub = fpath[len(rel_prefix):]
+                    if not sub:
+                        continue
+                    badge = "?" if xy == "??" else ("D" if "D" in xy else ("A" if "A" in xy else "M"))
+                    if "/" in sub:
+                        dir_dirty.add(sub.split("/", 1)[0])
+                    else:
+                        file_badges[sub] = badge
+                for entry in listing["entries"]:
+                    if entry["kind"] == "dir":
+                        if entry["name"] in dir_dirty:
+                            entry["git"] = "•"
+                    elif entry["name"] in file_badges:
+                        entry["git"] = file_badges[entry["name"]]
+        except (OSError, TimeoutError):
+            pass
+
+        return listing
+
+    @api.get("/projects/{project}/files/search")
+    async def search_files_endpoint(project: str, q: str = Query(default="", max_length=200)):
+        if not cfg.get("file_viewer", True):
+            raise HTTPException(404, "File viewer is disabled")
+        check_project_or_refresh(project, 404)
+        root = Path(cfg["projects"][project])
+        return await asyncio.to_thread(
+            files.search_files,
+            root,
+            q,
+            data_dir=config.DATA,
+            extra_deny=tuple(cfg.get("file_viewer_deny", ())),
+        )
 
     @api.get("/projects/{project}/files/meta")
     async def file_meta_endpoint(project: str, path: str = Query(...)):
@@ -1296,6 +1360,22 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             if len(data) > uploads.MAX_FILE:
                 raise HTTPException(413, "That file is larger than 15 MB")
         return uploads.save(chat_id, name, bytes(data))
+
+    @api.delete("/chats/{chat_id}/uploads/{name}")
+    async def delete_chat_upload(chat_id: str, name: str):
+        chat_or_404(chat_id)
+        if not name or "\0" in name or "/" in name or "\\" in name or name in (".", ".."):
+            raise HTTPException(400, "Invalid attachment name")
+        udir = uploads.upload_dir(chat_id).resolve()
+        target = (udir / name).resolve()
+        try:
+            if not target.is_relative_to(udir):
+                raise HTTPException(400, "Invalid attachment name")
+        except (ValueError, AttributeError):
+            raise HTTPException(400, "Invalid attachment name")
+        if target.is_file():
+            target.unlink(missing_ok=True)
+        return {"ok": True}
 
     @api.delete("/chats/{chat_id}")
     async def delete_chat(chat_id: str):

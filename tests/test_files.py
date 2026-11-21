@@ -334,3 +334,48 @@ def test_deny_dirs_and_allow_despite_deny(tmp_path: Path, deny_dir: str):
     assert all(e["name"] != deny_dir for e in listing["entries"])
 
 
+def test_list_dir_show_hidden_and_search_files(tmp_path: Path, monkeypatch):
+    from starlette.testclient import TestClient
+    from agents_dialpad.app import create_app
+    from agents_dialpad import config
+
+    data = tmp_path / "data"
+    data.mkdir()
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "node_modules" / "pkg").mkdir(parents=True)
+    (ws / ".hidden_note").write_text("hi", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1", encoding="utf-8")
+    (ws / "src" / "main.py").write_text("print(1)", encoding="utf-8")
+    (ws / "node_modules" / "pkg" / "main.js").write_text("x", encoding="utf-8")
+
+    # Symlink loop must not hang search_files
+    (ws / "src" / "loop").symlink_to(ws)
+
+    # Default hides dotfiles, show_hidden=True shows non-denied dotfiles
+    assert [e["name"] for e in files.list_dir(ws, "", data_dir=data)["entries"]] == ["node_modules", "src"]
+    shown = [e["name"] for e in files.list_dir(ws, "", data_dir=data, show_hidden=True)["entries"]]
+    assert ".hidden_note" in shown
+    assert ".env" not in shown
+
+    # search_files skips node_modules, .env, symlink loops
+    res = files.search_files(ws, "main", data_dir=data)
+    assert [r["path"] for r in res["results"]] == ["src/main.py"]
+    assert files.search_files(ws, ".env", data_dir=data)["results"] == []
+
+    # Cap at max_results
+    for i in range(5):
+        (ws / "src" / f"item_{i}.txt").write_text("x", encoding="utf-8")
+    capped = files.search_files(ws, "item_", data_dir=data, max_results=3)
+    assert len(capped["results"]) == 3
+    assert capped["truncated"] is True
+
+    # HTTP route /files/search
+    monkeypatch.setattr(config, "DATA", data)
+    cfg = {"projects": {"workspace": str(ws)}, "file_viewer": True, "token": "t", "port": 0}
+    client = TestClient(create_app(cfg=cfg, token="t"))
+    r = client.get("/api/projects/workspace/files/search?q=main", headers={"Authorization": "Bearer t"})
+    assert r.status_code == 200
+    assert [x["path"] for x in r.json()["results"]] == ["src/main.py"]
+
+

@@ -1840,3 +1840,33 @@ dialog.sheet.dark-pages .pdf-thumb-canvas-box canvas {
 }
 .cloud-facts dt { color: var(--text-2); }
 .cloud-facts dd { margin: 0; overflow-wrap: anywhere; }
+
+.git-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.git-badge.git-M { color: #d97706; background: rgba(217, 119, 6, 0.14); }
+.git-badge.git-A { color: #16a34a; background: rgba(22, 163, 74, 0.14); }
+.git-badge.git-D { color: #dc2626; background: rgba(220, 38, 38, 0.14); }
+.git-badge.git-U { color: #64748b; background: rgba(100, 116, 139, 0.14); }
+.file-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.file-row-wrap .file-row {
+  flex: 1;
+  min-width: 0;
+}
+mark.search-match.current {
+  background: #f59e0b;
+  color: #000;
+}

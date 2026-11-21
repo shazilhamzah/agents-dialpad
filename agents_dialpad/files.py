@@ -324,6 +324,7 @@ def list_dir(
     *,
     data_dir: Path,
     extra_deny: tuple[str, ...] = (),
+    show_hidden: bool = False,
 ) -> dict[str, Any]:
     """List directory entries for project browsing."""
     folder = resolve(root, rel, data_dir=data_dir, extra_deny=extra_deny, allow_root=True)
@@ -335,8 +336,8 @@ def list_dir(
     norm_root = Path(os.path.normcase(str(resolved_root)))
     norm_data = Path(os.path.normcase(str(resolved_data)))
 
-    dir_entries: list[dict[str, Any]] = []
-    file_entries: list[dict[str, Any]] = []
+    raw_dirs: list[tuple[str, int]] = []
+    raw_files: list[tuple[str, Path, int, int]] = []
 
     try:
         deny_dirs_lower = {d.lower() for d in DENY_DIRS}
@@ -348,6 +349,8 @@ def list_dir(
                 if fnmatch.fnmatch(name, TEMP_UPLOAD_GLOB):
                     continue
                 if is_denied(name, extra_deny):
+                    continue
+                if not show_hidden and name.startswith("."):
                     continue
 
                 try:
@@ -367,38 +370,124 @@ def list_dir(
                     continue
 
                 if entry.is_dir(follow_symlinks=True):
-                    dir_entries.append({
-                        "name": name,
-                        "kind": "dir",
-                        "size": 0,
-                        "mtime": int(st.st_mtime),
-                        "type": "dir",
-                    })
+                    raw_dirs.append((name, int(st.st_mtime)))
                 else:
-                    k = kind_for(entry_path)
-                    file_entries.append({
-                        "name": name,
-                        "kind": "file",
-                        "size": st.st_size,
-                        "mtime": int(st.st_mtime),
-                        "type": k,
-                    })
+                    raw_files.append((name, entry_path, st.st_size, int(st.st_mtime)))
     except OSError as e:
         raise FileNotFoundError("Directory not found") from e
 
-    dir_entries.sort(key=lambda x: x["name"].lower())
-    file_entries.sort(key=lambda x: x["name"].lower())
+    raw_dirs.sort(key=lambda x: x[0].lower())
+    raw_files.sort(key=lambda x: x[0].lower())
 
-    all_entries = dir_entries + file_entries
-    truncated = len(all_entries) > MAX_LIST
+    total = len(raw_dirs) + len(raw_files)
+    truncated = total > MAX_LIST
     if truncated:
-        all_entries = all_entries[:MAX_LIST]
+        if len(raw_dirs) >= MAX_LIST:
+            raw_dirs = raw_dirs[:MAX_LIST]
+            raw_files = []
+        else:
+            raw_files = raw_files[: MAX_LIST - len(raw_dirs)]
+
+    dir_entries = [
+        {"name": name, "kind": "dir", "size": 0, "mtime": mtime, "type": "dir"}
+        for name, mtime in raw_dirs
+    ]
+    file_entries = [
+        {"name": name, "kind": "file", "size": size, "mtime": mtime, "type": kind_for(entry_path)}
+        for name, entry_path, size, mtime in raw_files
+    ]
 
     return {
         "path": rel,
-        "entries": all_entries,
+        "entries": dir_entries + file_entries,
         "truncated": truncated,
     }
+
+
+SEARCH_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", "dist", "build"})
+
+
+def search_files(
+    root: Path,
+    query: str,
+    *,
+    data_dir: Path,
+    extra_deny: tuple[str, ...] = (),
+    max_results: int = 200,
+    max_dirs: int = 20000,
+    max_seconds: float = 3.0,
+) -> dict[str, Any]:
+    """Walk project root (followlinks=False) for filename substring matches, respecting denylist and limits."""
+    q = query.strip().lower()
+    if not q:
+        return {"results": [], "truncated": False}
+
+    resolved_root = root.resolve()
+    resolved_data = data_dir.resolve()
+    norm_root = Path(os.path.normcase(str(resolved_root)))
+    norm_data = Path(os.path.normcase(str(resolved_data)))
+    if norm_root == norm_data:
+        return {"results": [], "truncated": False}
+
+    deny_dirs_lower = {d.lower() for d in DENY_DIRS}
+    results: list[dict[str, Any]] = []
+    dirs_seen = 0
+    truncated = False
+    deadline = time.monotonic() + max_seconds
+
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        dirs_seen += 1
+        if dirs_seen > max_dirs or time.monotonic() > deadline:
+            truncated = True
+            break
+
+        # Prune skipped/denied directories in-place
+        kept_dirs: list[str] = []
+        for d in dirnames:
+            dl = d.lower()
+            if dl in SEARCH_SKIP_DIRS or dl in deny_dirs_lower or is_denied(d, extra_deny):
+                continue
+            cand = Path(dirpath) / d
+            if cand.is_symlink():
+                continue
+            norm_cand = Path(os.path.normcase(str(cand.resolve())))
+            if not norm_root.is_relative_to(norm_data):
+                if norm_cand == norm_data or norm_cand.is_relative_to(norm_data):
+                    continue
+            kept_dirs.append(d)
+        kept_dirs.sort(key=str.lower)
+        dirnames[:] = kept_dirs
+
+        rel_dir = Path(dirpath).relative_to(resolved_root).as_posix()
+        prefix = "" if rel_dir == "." else rel_dir + "/"
+
+        for fname in sorted(filenames, key=str.lower):
+            if fnmatch.fnmatch(fname, TEMP_UPLOAD_GLOB) or is_denied(fname, extra_deny):
+                continue
+            if q in fname.lower():
+                fpath = Path(dirpath) / fname
+                try:
+                    if fpath.is_symlink():
+                        norm_f = Path(os.path.normcase(str(fpath.resolve())))
+                        if not (norm_f == norm_root or norm_f.is_relative_to(norm_root)):
+                            continue
+                    st = fpath.stat()
+                except OSError:
+                    continue
+                results.append({
+                    "name": fname,
+                    "path": prefix + fname,
+                    "kind": "file",
+                    "size": st.st_size,
+                    "mtime": int(st.st_mtime),
+                })
+                if len(results) >= max_results:
+                    truncated = True
+                    break
+        if truncated:
+            break
+
+    return {"results": results, "truncated": truncated}
 
 
 MAX_UPLOAD = 200 * 1024 * 1024

@@ -42,6 +42,11 @@ def test_store_folder_roundtrip_and_rename(tmp_path):
     s.rename_folder("dialtone", "Security", "")
     assert s.get(c1["id"])["folder"] == ""
 
+    # Case-insensitive rename
+    c4 = s.create("claude", "dialtone", "readonly", folder="Auth/OAuth")
+    assert s.rename_folder("dialtone", "auth", "Identity") == 1
+    assert s.get(c4["id"])["folder"] == "Identity/OAuth"
+
 
 def test_folder_store_crud_and_persistence(tmp_path):
     p = tmp_path / "folders.json"
@@ -67,6 +72,9 @@ def test_folder_store_crud_and_persistence(tmp_path):
 
     with pytest.raises(ValueError, match="already exists"):
         fs.rename("dialtone", "Bugs", "auth")
+
+    with pytest.raises(KeyError):
+        fs.rename("dialtone", "DoesNotExist", "Other")
 
     # Reload from disk
     fs2 = FolderStore(p)

@@ -732,6 +732,9 @@ function sideMenuItems() {
   } else {
     items.push({ icon: 'bell', label: 'Turn on notifications', run: enablePush });
   }
+  if (state.info && state.info.file_viewer !== false && state.info.projects && state.info.projects.length) {
+    items.push({ icon: 'folder', label: 'Files', run: openProjectFilesPicker });
+  }
   if (state.info && state.info.has_schedules) {
     items.push({ icon: 'clock', label: 'Schedules', run: openSchedules });
   }
@@ -739,6 +742,22 @@ function sideMenuItems() {
     items.push({ icon: 'cloud', label: 'Cloud machine', run: openCloud });
   }
   return items;
+}
+
+function openProjectFilesPicker() {
+  const projs = (state.info && state.info.projects) || [];
+  if (!projs.length) return toast('No projects configured');
+  if (projs.length === 1) return openFiles('', projs[0]);
+  const rows = projs.map((p) => `<button type="button" class="file-row proj-pick-row" data-project="${esc(p)}">${icon('folder')}<div class="file-row-info"><span class="file-row-name">${esc(p)}</span></div>${icon('chev')}</button>`).join('');
+  const dlg = openSheet(`<h2>Project files</h2><p class="lede">Choose a project to browse.</p><div class="files-list">${rows}</div><div class="actions"><button type="button" class="btn secondary" data-close>Cancel</button></div>`, 'Project files');
+  $$('.proj-pick-row', dlg).forEach((b) => {
+    b.onclick = () => {
+      const p = b.dataset.project;
+      dlg.close();
+      openFiles('', p);
+    };
+  });
+  $('[data-close]', dlg).onclick = () => dlg.close();
 }
 
 /* ===================== cloud machine ===================== */
@@ -2318,7 +2337,7 @@ function buildPane(chat) {
       <div id="attachments" class="attachments-row" hidden></div>
       <div class="meta-row"><button class="chip" id="btn-model" type="button" aria-label="Change model"><span id="model-label"></span>${icon('chev')}</button></div>
       <div class="row">
-        <input type="file" id="file-input" multiple accept="image/*,.pdf,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py" hidden>
+        <input type="file" id="file-input" multiple accept=".png,.jpg,.jpeg,.gif,.webp,.heic,.pdf,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py" hidden>
         <button class="icon-btn clip-btn" id="btn-clip" type="button" aria-label="Attach files">${icon('clip')}</button>
         <div class="field"><label class="sr" for="input">Message</label>
           <textarea id="input" rows="1" placeholder="Message" enterkeyhint="${enterToSend ? 'send' : 'enter'}"></textarea></div>
@@ -2380,6 +2399,9 @@ function buildPane(chat) {
         const idx = parseInt(b.dataset.idx, 10);
         const item = cur.pending[idx];
         if (item && item.url) URL.revokeObjectURL(item.url);
+        if (item && item.name && cur && cur.chat) {
+          api('/chats/' + cur.chat.id + '/uploads/' + encodeURIComponent(item.name), { method: 'DELETE' }).catch(() => {});
+        }
         cur.pending.splice(idx, 1);
         renderAttachments();
         updateSendBtn();
@@ -2684,8 +2706,8 @@ async function deleteFolder(project, folderPath) {
   const ok = await confirmSheet({
     title: `Delete folder “${leaf}”?`,
     body: parent
-      ? `Sessions and subfolders inside move back to “${parent}”.`
-      : 'Sessions inside stay in the project (moved back to project root).',
+      ? 'Subfolders are removed and their chats move to the parent folder.'
+      : 'Subfolders are removed and their chats move to the project root.',
     confirm: 'Delete folder',
     danger: true,
   });
@@ -2946,10 +2968,12 @@ async function openChanges() {
 
 /* ===================== file browser & viewer ===================== */
 /* Upload one file into a project folder. XHR (not fetch) so a slow phone connection shows real progress. */
-function uploadToProject(project, dirPath, file, onProgress, retried = false) {
+function uploadToProject(project, dirPath, file, onProgress, opts = {}, retried = false) {
+  const { overwrite = 'ask', onXhr } = opts;
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    const url = `/api/projects/${encodeURIComponent(project)}/files/upload?path=${encodeURIComponent(dirPath)}&name=${encodeURIComponent(file.name)}`;
+    if (onXhr) onXhr(xhr);
+    const url = `/api/projects/${encodeURIComponent(project)}/files/upload?path=${encodeURIComponent(dirPath)}&name=${encodeURIComponent(file.name)}&overwrite=${encodeURIComponent(overwrite)}`;
     xhr.open('PUT', url);
     xhr.setRequestHeader('Authorization', 'Bearer ' + token);
     const unlock = sessionStorage.getItem('ag_unlock');
@@ -2957,17 +2981,23 @@ function uploadToProject(project, dirPath, file, onProgress, retried = false) {
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
     xhr.onerror = () => reject(new Error('Upload failed: connection lost'));
+    xhr.onabort = () => reject(new Error('Upload cancelled'));
     xhr.onload = async () => {
       if (xhr.status === 401) return reject(new AuthError());
       if (xhr.status === 423 && !retried) {
         try {
           await promptUnlock();
-          resolve(await uploadToProject(project, dirPath, file, onProgress, true));
+          resolve(await uploadToProject(project, dirPath, file, onProgress, opts, true));
         } catch (e) { reject(e); }
         return;
       }
       let data = null;
       try { data = JSON.parse(xhr.responseText); } catch { /* not json */ }
+      if (xhr.status === 409 && data && data.exists) {
+        const err = new Error(data.detail || 'File already exists');
+        err.exists = true;
+        return reject(err);
+      }
       if (xhr.status < 200 || xhr.status >= 300) return reject(new Error((data && data.detail) || xhr.statusText || 'Upload failed'));
       resolve(data || {});
     };
@@ -5080,10 +5110,14 @@ async function openTextViewer(project, path, meta) {
       let displayText = rawText;
       let jsonErrorNote = '';
       if (meta.kind === 'json') {
-        try {
-          displayText = JSON.stringify(JSON.parse(rawText), null, 2);
-        } catch {
-          jsonErrorNote = '<div class="files-notice">Not valid JSON</div>';
+        if (isTruncated) {
+          jsonErrorNote = '<div class="files-notice">Too large to format (first 1 MB shown as text)</div>';
+        } else {
+          try {
+            displayText = JSON.stringify(JSON.parse(rawText), null, 2);
+          } catch {
+            jsonErrorNote = '<div class="files-notice">Not valid JSON</div>';
+          }
         }
       }
 
@@ -5104,8 +5138,20 @@ async function openTextViewer(project, path, meta) {
       findInput.setAttribute('aria-label', 'Find in file');
       const findCount = document.createElement('span');
       findCount.className = 'find-count';
+      const findPrevBtn = document.createElement('button');
+      findPrevBtn.type = 'button';
+      findPrevBtn.className = 'btn secondary icon-btn';
+      findPrevBtn.setAttribute('aria-label', 'Previous match');
+      findPrevBtn.textContent = '▲';
+      const findNextBtn = document.createElement('button');
+      findNextBtn.type = 'button';
+      findNextBtn.className = 'btn secondary icon-btn';
+      findNextBtn.setAttribute('aria-label', 'Next match');
+      findNextBtn.textContent = '▼';
       findBar.appendChild(findInput);
       findBar.appendChild(findCount);
+      findBar.appendChild(findPrevBtn);
+      findBar.appendChild(findNextBtn);
       codeContainer.appendChild(findBar);
 
       const codeBody = document.createElement('div');
@@ -5118,8 +5164,10 @@ async function openTextViewer(project, path, meta) {
       const chunks = FilesUtil.chunkLines(lines, 500);
 
       let lineOffset = 0;
-      function renderChunk(chunkIndex) {
-        if (chunkIndex >= chunks.length) return;
+      let renderedChunks = 0;
+      const lineEls = [];
+      function renderChunkSync(chunkIndex) {
+        if (chunkIndex >= chunks.length || chunkIndex < renderedChunks) return;
         const currentChunk = chunks[chunkIndex];
         const frag = document.createDocumentFragment();
         for (let i = 0; i < currentChunk.length; i++) {
@@ -5137,18 +5185,34 @@ async function openTextViewer(project, path, meta) {
           lineEl.appendChild(numEl);
           lineEl.appendChild(textEl);
           frag.appendChild(lineEl);
+          lineEls.push(textEl);
         }
         codeBody.appendChild(frag);
         lineOffset += currentChunk.length;
+        renderedChunks = chunkIndex + 1;
+      }
 
+      function renderChunkAsync(chunkIndex) {
+        if (chunkIndex >= chunks.length) return;
+        renderChunkSync(chunkIndex);
         if (chunkIndex + 1 < chunks.length) {
-          requestAnimationFrame(() => renderChunk(chunkIndex + 1));
+          requestAnimationFrame(() => renderChunkAsync(renderedChunks));
         }
       }
-      renderChunk(0);
+      renderChunkAsync(0);
 
-      findInput.oninput = () => {
-        const query = findInput.value;
+      function ensureLineRendered(lineIdx) {
+        const targetChunk = Math.floor(lineIdx / 500);
+        while (renderedChunks <= targetChunk && renderedChunks < chunks.length) {
+          renderChunkSync(renderedChunks);
+        }
+      }
+
+      let allMatches = [];
+      let curMatchIdx = -1;
+      let curQuery = '';
+
+      function applyMatchHighlight() {
         $$('mark.search-match', codeBody).forEach((m) => {
           const parent = m.parentNode;
           if (parent) {
@@ -5156,38 +5220,80 @@ async function openTextViewer(project, path, meta) {
             parent.normalize();
           }
         });
+        if (!curQuery || allMatches.length === 0) return;
+        const active = curMatchIdx >= 0 ? allMatches[curMatchIdx] : null;
+        if (active) ensureLineRendered(active.lineIdx);
+
+        const byLine = new Map();
+        for (let i = 0; i < allMatches.length; i++) {
+          const m = allMatches[i];
+          if (m.lineIdx >= lineEls.length) continue;
+          if (!byLine.has(m.lineIdx)) byLine.set(m.lineIdx, []);
+          byLine.get(m.lineIdx).push({ ...m, isCur: i === curMatchIdx });
+        }
+        let activeMarkEl = null;
+        byLine.forEach((lineMatches, lIdx) => {
+          const tNode = lineEls[lIdx];
+          const original = lines[lIdx] || ' ';
+          tNode.textContent = '';
+          let lastIdx = 0;
+          for (const m of lineMatches) {
+            if (m.startCol > lastIdx) {
+              tNode.appendChild(document.createTextNode(original.substring(lastIdx, m.startCol)));
+            }
+            const mark = document.createElement('mark');
+            mark.className = `search-match${m.isCur ? ' current' : ''}`;
+            mark.textContent = original.substring(m.startCol, m.endCol);
+            tNode.appendChild(mark);
+            if (m.isCur) activeMarkEl = mark;
+            lastIdx = m.endCol;
+          }
+          if (lastIdx < original.length) {
+            tNode.appendChild(document.createTextNode(original.substring(lastIdx)));
+          }
+        });
+        if (activeMarkEl) {
+          activeMarkEl.scrollIntoView({ block: 'center', inline: 'nearest' });
+        }
+      }
+
+      function jumpMatch(delta) {
+        if (!allMatches.length) return;
+        curMatchIdx = (curMatchIdx + delta + allMatches.length) % allMatches.length;
+        findCount.textContent = `${curMatchIdx + 1} / ${allMatches.length}`;
+        applyMatchHighlight();
+      }
+
+      findPrevBtn.onclick = () => jumpMatch(-1);
+      findNextBtn.onclick = () => jumpMatch(1);
+
+      findInput.oninput = () => {
+        const query = findInput.value;
+        curQuery = query;
+        allMatches = [];
+        curMatchIdx = -1;
         if (!query) {
           findCount.textContent = '';
+          applyMatchHighlight();
           return;
         }
-        let matches = 0;
-        const textNodes = $$('.code-line-text', codeBody);
         const lowerQ = query.toLowerCase();
-        for (const tNode of textNodes) {
-          const original = tNode.textContent;
-          const lowerOrig = original.toLowerCase();
-          if (lowerOrig.includes(lowerQ)) {
-            tNode.textContent = '';
-            let lastIdx = 0;
-            let idx = lowerOrig.indexOf(lowerQ, lastIdx);
-            while (idx !== -1) {
-              matches++;
-              if (idx > lastIdx) {
-                tNode.appendChild(document.createTextNode(original.substring(lastIdx, idx)));
-              }
-              const mark = document.createElement('mark');
-              mark.className = 'search-match';
-              mark.textContent = original.substring(idx, idx + query.length);
-              tNode.appendChild(mark);
-              lastIdx = idx + query.length;
-              idx = lowerOrig.indexOf(lowerQ, lastIdx);
-            }
-            if (lastIdx < original.length) {
-              tNode.appendChild(document.createTextNode(original.substring(lastIdx)));
-            }
+        for (let lIdx = 0; lIdx < lines.length; lIdx++) {
+          const lowerLine = lines[lIdx].toLowerCase();
+          let pos = lowerLine.indexOf(lowerQ, 0);
+          while (pos !== -1) {
+            allMatches.push({ lineIdx: lIdx, startCol: pos, endCol: pos + query.length });
+            pos = lowerLine.indexOf(lowerQ, pos + query.length);
           }
         }
-        findCount.textContent = `${matches} match${matches === 1 ? '' : 'es'}`;
+        if (allMatches.length === 0) {
+          findCount.textContent = '0 matches';
+          applyMatchHighlight();
+        } else {
+          curMatchIdx = 0;
+          findCount.textContent = `1 / ${allMatches.length}`;
+          applyMatchHighlight();
+        }
       };
     }
 
@@ -5235,9 +5341,9 @@ async function openFileMetadata(project, path, preloadedMeta) {
   }
 }
 
-async function openFiles(initialPath) {
-  if (!cur || !cur.chat) return;
-  const project = cur.chat.project;
+async function openFiles(initialPath, projectOverride) {
+  const project = projectOverride || (cur && cur.chat && cur.chat.project);
+  if (!project) return;
   let curPath = initialPath !== undefined ? initialPath : (state.fileDirs[project] || '');
 
   if (!pdfjsModule) {
@@ -5248,10 +5354,64 @@ async function openFiles(initialPath) {
 
   const canWrite = !!(state.info && state.info.file_upload);
   const maxUploadMb = (state.info && state.info.file_upload_max_mb) || 200;
-  let uploadRowsHtml = '';  // failed upload rows survive a re-render so the reason stays visible
+  const uploadStateMap = new Map();
+  let sortPrefs = { by: 'name', dir: 'asc' };
+  try {
+    const rawSort = LS.get('ag_files_sort');
+    if (rawSort) {
+      const p = JSON.parse(rawSort);
+      if (p && ['name', 'mtime', 'size'].includes(p.by)) sortPrefs.by = p.by;
+      if (p && ['asc', 'desc'].includes(p.dir)) sortPrefs.dir = p.dir;
+    }
+  } catch {}
+  let showHidden = LS.get('ag_files_hidden') === '1';
+
   const dlg = openSheet('<h2>Files</h2><p class="lede">Loading…</p>', 'Project files');
   dlg.classList.add('wide');
   const body = $('.sheet-body', dlg);
+
+  function hasActiveUploads() {
+    for (const u of uploadStateMap.values()) {
+      if (u.state === 'uploading') return true;
+    }
+    return false;
+  }
+
+  dlg.addEventListener('close', () => {
+    for (const u of uploadStateMap.values()) {
+      if (u.xhr && u.state === 'uploading') {
+        try { u.xhr.abort(); } catch {}
+      }
+    }
+  });
+
+  async function requestCloseFiles() {
+    if (hasActiveUploads()) {
+      const ok = await confirmSheet({
+        title: 'Cancel uploads?',
+        body: 'Uploads are still in progress. Closing will cancel them.',
+        confirm: 'Cancel uploads',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    dlg.close();
+  }
+
+  function insertPathInMessage(relPath) {
+    const inp = $('#input');
+    if (!inp) return;
+    dlg.close();
+    const snippet = '`' + relPath + '`';
+    const start = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+    const end = typeof inp.selectionEnd === 'number' ? inp.selectionEnd : inp.value.length;
+    const val = inp.value;
+    inp.value = val.slice(0, start) + snippet + val.slice(end);
+    const pos = start + snippet.length;
+    inp.focus();
+    try { inp.setSelectionRange(pos, pos); } catch {}
+    inp.dispatchEvent(new Event('input'));
+  }
 
   async function loadFolder(targetPath) {
     curPath = targetPath || '';
@@ -5260,7 +5420,7 @@ async function openFiles(initialPath) {
 
     let data;
     try {
-      data = await getJSON(`/projects/${encodeURIComponent(project)}/files?path=${encodeURIComponent(curPath)}`);
+      data = await getJSON(`/projects/${encodeURIComponent(project)}/files?path=${encodeURIComponent(curPath)}&show_hidden=${showHidden ? 1 : 0}`);
     } catch (e) {
       dlg.close();
       return handleErr(e);
@@ -5268,10 +5428,34 @@ async function openFiles(initialPath) {
 
     const allEntries = data.entries || [];
     let filterQuery = '';
+    let projectSearchResults = null;
+    let projectSearchTruncated = false;
+
+    function sortedEntries(list) {
+      const copy = [...list];
+      const mult = sortPrefs.dir === 'desc' ? -1 : 1;
+      copy.sort((a, b) => {
+        if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+        if (sortPrefs.by === 'mtime') return ((a.mtime || 0) - (b.mtime || 0)) * mult || a.name.localeCompare(b.name);
+        if (sortPrefs.by === 'size') return ((a.size || 0) - (b.size || 0)) * mult || a.name.localeCompare(b.name);
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) * mult;
+      });
+      return copy;
+    }
+
+    function renderUploadRowsHtml() {
+      if (!uploadStateMap.size) return '';
+      let html = '';
+      for (const u of uploadStateMap.values()) {
+        const cls = u.state === 'done' ? ' done' : (u.state === 'failed' ? ' failed' : '');
+        html += `<div class="files-upload-row${cls}" data-upload="${esc(u.name)}"><span class="files-upload-name">${esc(u.name)}</span><progress max="1" value="${u.progress}"></progress><span class="files-upload-status">${esc(u.status)}</span></div>`;
+      }
+      return html;
+    }
 
     function renderList() {
       const q = filterQuery.trim().toLowerCase();
-      const filtered = q ? allEntries.filter((e) => e.name.toLowerCase().includes(q)) : allEntries;
+      const filtered = sortedEntries(q ? allEntries.filter((e) => e.name.toLowerCase().includes(q)) : allEntries);
 
       const crumbsList = FilesUtil.crumbs(project, curPath);
       const crumbsHtml = crumbsList.map((c, idx) => {
@@ -5320,25 +5504,57 @@ async function openFiles(initialPath) {
       }
 
       let listHtml = '';
-      if (!filtered.length) {
+      if (projectSearchResults !== null) {
+        if (!projectSearchResults.length) {
+          listHtml = `<div class="files-empty">No matching files in project</div>`;
+        } else {
+          listHtml = projectSearchResults.map((item) => `
+            <div class="file-row-wrap">
+              <button type="button" class="file-row search-result-row" data-path="${esc(item.path)}">
+                ${icon('file')}
+                <div class="file-row-info">
+                  <span class="file-row-name">${esc(item.path)}</span>
+                  <span class="file-row-meta">${esc(FilesUtil.humanSize(item.size))}, ${esc(FilesUtil.ago(item.mtime))}</span>
+                </div>
+              </button>
+              ${cur && cur.chat ? `<button type="button" class="icon-btn file-insert-btn" data-insert-path="${esc(item.path)}" aria-label="Insert path in message" title="Insert path in message">${icon('plus')}</button>` : ''}
+            </div>
+          `).join('');
+          if (projectSearchTruncated) {
+            listHtml += `<div class="files-notice">Showing first results (search truncated).</div>`;
+          }
+        }
+      } else if (!filtered.length) {
         listHtml = `<div class="files-empty">${q ? 'No matching files' : 'This folder is empty'}</div>`;
       } else {
         listHtml = filtered.map((item) => {
           const isDir = item.kind === 'dir';
           const iconName = isDir ? 'folder' : (item.type === 'image' ? 'image' : item.type === 'pdf' ? 'pdf' : (item.type === 'text' || item.type === 'markdown' || item.type === 'json' || item.type === 'csv') ? 'code' : 'file');
           const metaText = isDir ? '' : `${FilesUtil.humanSize(item.size)}, ${FilesUtil.ago(item.mtime)}`;
+          const gitLetter = item.git || '';
+          const gitCls = gitLetter === '?' ? 'git-U' : (gitLetter === '•' ? 'git-M' : `git-${gitLetter}`);
+          const gitBadge = gitLetter ? `<span class="git-badge ${gitCls}">${esc(gitLetter)}</span>` : '';
+          const fullItemPath = FilesUtil.joinPath(curPath, item.name);
           return `
-            <button type="button" class="file-row" data-name="${esc(item.name)}" data-kind="${esc(item.kind)}" aria-label="${isDir ? 'Folder ' + esc(item.name) : 'File ' + esc(item.name)}">
-              ${icon(iconName)}
-              <div class="file-row-info">
-                <span class="file-row-name">${esc(item.name)}</span>
-                ${metaText ? `<span class="file-row-meta">${esc(metaText)}</span>` : ''}
-              </div>
-              ${isDir ? icon('chev') : ''}
-            </button>
+            <div class="file-row-wrap">
+              <button type="button" class="file-row" data-name="${esc(item.name)}" data-kind="${esc(item.kind)}" aria-label="${isDir ? 'Folder ' + esc(item.name) : 'File ' + esc(item.name)}">
+                ${icon(iconName)}
+                <div class="file-row-info">
+                  <span class="file-row-name">${esc(item.name)}</span>
+                  ${metaText ? `<span class="file-row-meta">${esc(metaText)}</span>` : ''}
+                </div>
+                ${gitBadge}
+                ${isDir ? icon('chev') : ''}
+              </button>
+              ${!isDir && cur && cur.chat ? `<button type="button" class="icon-btn file-insert-btn" data-insert-path="${esc(fullItemPath)}" aria-label="Insert path in message" title="Insert path in message">${icon('plus')}</button>` : ''}
+            </div>
           `;
         }).join('');
       }
+
+      const searchWholeRow = q.length >= 2 && projectSearchResults === null
+        ? `<button type="button" class="btn secondary" id="btn-search-whole-project" style="width:100%;margin-bottom:8px;">Search whole project for “${esc(filterQuery.trim())}”</button>`
+        : '';
 
       const liveNotice = (cur && cur.live) ? `<div class="files-notice">Agent is working here, files may change</div>` : '';
       const truncationNotice = data.truncated ? `<div class="files-notice files-notice-truncated">Folder contains over 1,000 files. Showing first 1,000; use filter to find files.</div>` : '';
@@ -5350,6 +5566,7 @@ async function openFiles(initialPath) {
             <div class="files-crumbs">${crumbsHtml}</div>
             ${canWrite ? `<button type="button" class="btn secondary icon-btn" id="btn-files-mkdir" aria-label="New folder here" title="New folder">${icon('folderPlus')}</button>
             <button type="button" class="btn secondary icon-btn" id="btn-files-upload" aria-label="Upload files here" title="Upload files here">${icon('upload')}</button>` : ''}
+            <button type="button" class="btn secondary icon-btn" id="btn-files-sort" aria-label="Sort & view options" title="Sort & options">${icon('more')}</button>
             <button type="button" class="btn secondary icon-btn" id="btn-files-refresh" aria-label="Refresh folder">${icon('refresh')}</button>
           </div>
         </div>
@@ -5359,10 +5576,11 @@ async function openFiles(initialPath) {
           <button class="btn secondary" type="button" id="files-mkdir-cancel">Cancel</button>
         </form>
         <input type="file" id="files-upload-input" multiple hidden>
-        <div class="files-uploads" id="files-uploads" aria-live="polite">${uploadRowsHtml}</div>` : ''}
+        <div class="files-uploads" id="files-uploads" aria-live="polite">${renderUploadRowsHtml()}</div>` : ''}
         ${liveNotice}
         ${truncationNotice}
         <input type="search" class="files-filter ${data.truncated ? 'prominent' : ''}" placeholder="Filter current folder…" value="${esc(filterQuery)}" aria-label="Filter current folder">
+        ${searchWholeRow}
         ${recentHtml}
         <div class="files-list">${listHtml}</div>
         <div class="actions"><button class="btn secondary" type="button" id="btn-files-close">Close</button></div>
@@ -5374,6 +5592,29 @@ async function openFiles(initialPath) {
       const refreshBtn = $('#btn-files-refresh', body);
       if (refreshBtn) {
         refreshBtn.onclick = () => loadFolder(curPath);
+      }
+      const sortBtn = $('#btn-files-sort', body);
+      if (sortBtn) {
+        const setSort = (by) => {
+          if (sortPrefs.by === by) sortPrefs.dir = sortPrefs.dir === 'asc' ? 'desc' : 'asc';
+          else sortPrefs = { by, dir: by === 'name' ? 'asc' : 'desc' };
+          LS.set('ag_files_sort', JSON.stringify(sortPrefs));
+          renderList();
+        };
+        sortBtn.onclick = (e) => openMenu(e.currentTarget, [
+          { icon: 'file', label: `Sort: Name ${sortPrefs.by === 'name' ? (sortPrefs.dir === 'asc' ? '↑' : '↓') : ''}`, run: () => setSort('name') },
+          { icon: 'clock', label: `Sort: Modified ${sortPrefs.by === 'mtime' ? (sortPrefs.dir === 'asc' ? '↑' : '↓') : ''}`, run: () => setSort('mtime') },
+          { icon: 'gauge', label: `Sort: Size ${sortPrefs.by === 'size' ? (sortPrefs.dir === 'asc' ? '↑' : '↓') : ''}`, run: () => setSort('size') },
+          {
+            icon: 'search',
+            label: showHidden ? 'Hide dotfiles' : 'Show hidden files',
+            run: () => {
+              showHidden = !showHidden;
+              LS.set('ag_files_hidden', showHidden ? '1' : '0');
+              loadFolder(curPath);
+            },
+          },
+        ]);
       }
       if (canWrite) wireWriteControls();
       $$('.crumb-btn', body).forEach((btn) => {
@@ -5395,6 +5636,7 @@ async function openFiles(initialPath) {
       if (filterInput) {
         filterInput.oninput = (e) => {
           filterQuery = e.target.value;
+          projectSearchResults = null;
           renderList();
           const newInput = $('.files-filter', body);
           if (newInput) {
@@ -5403,7 +5645,25 @@ async function openFiles(initialPath) {
           }
         };
       }
-      $$('.file-row:not(.recent-row)', body).forEach((row) => {
+      const searchWholeBtn = $('#btn-search-whole-project', body);
+      if (searchWholeBtn) {
+        searchWholeBtn.onclick = async () => {
+          searchWholeBtn.disabled = true;
+          searchWholeBtn.textContent = 'Searching…';
+          try {
+            const res = await getJSON(`/projects/${encodeURIComponent(project)}/files/search?q=${encodeURIComponent(filterQuery.trim())}`);
+            projectSearchResults = res.results || [];
+            projectSearchTruncated = !!res.truncated;
+            renderList();
+          } catch (err) {
+            handleErr(err);
+          }
+        };
+      }
+      $$('.search-result-row', body).forEach((row) => {
+        row.onclick = () => openFileViewer(project, row.dataset.path);
+      });
+      $$('.file-row:not(.recent-row):not(.search-result-row)', body).forEach((row) => {
         row.onclick = () => {
           const name = row.dataset.name;
           const kind = row.dataset.kind;
@@ -5415,7 +5675,36 @@ async function openFiles(initialPath) {
           }
         };
       });
-      $('#btn-files-close', body).onclick = () => dlg.close();
+      $$('.file-insert-btn', body).forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          insertPathInMessage(btn.dataset.insertPath);
+        };
+      });
+      $('#btn-files-close', body).onclick = requestCloseFiles;
+    }
+
+    async function promptOverwriteChoice(filename) {
+      return new Promise((resolve) => {
+        const html = `
+          <h2>File already exists</h2>
+          <p class="lede">“${esc(filename)}” already exists in this folder.</p>
+          <div class="actions">
+            <button type="button" class="btn secondary" data-choice="cancel">Cancel</button>
+            <button type="button" class="btn secondary" data-choice="keep">Keep both</button>
+            <button type="button" class="btn primary" data-choice="replace">Replace</button>
+          </div>
+        `;
+        const askDlg = openSheet(html, 'File already exists');
+        let chosen = 'cancel';
+        $$('[data-choice]', askDlg).forEach((b) => {
+          b.onclick = () => {
+            chosen = b.dataset.choice;
+            askDlg.close();
+          };
+        });
+        askDlg.addEventListener('close', () => resolve(chosen));
+      });
     }
 
     function wireWriteControls() {
@@ -5433,7 +5722,6 @@ async function openFiles(initialPath) {
         try {
           const res = await postJSON(`/projects/${encodeURIComponent(project)}/files/mkdir`, { path: curPath, name });
           toast('Folder created');
-          uploadRowsHtml = '';
           loadFolder(res.path);
         } catch (err) { handleErr(err); }
       };
@@ -5444,37 +5732,77 @@ async function openFiles(initialPath) {
         picker.value = '';
         if (!picked.length) return;
         const dir = curPath;
-        const box = $('#files-uploads', body);
-        box.innerHTML = '';
         let ok = 0;
+
+        function syncUploadRow(u) {
+          const box = $('#files-uploads', body);
+          if (!box) return;
+          box.innerHTML = renderUploadRowsHtml();
+        }
+
         for (const file of picked) {
-          const row = document.createElement('div');
-          row.className = 'files-upload-row';
-          row.innerHTML = `<span class="files-upload-name">${esc(file.name)}</span><progress max="1" value="0"></progress><span class="files-upload-status">${esc(FilesUtil.humanSize(file.size))}</span>`;
-          box.appendChild(row);
-          const bar = $('progress', row);
-          const status = $('.files-upload-status', row);
+          const u = { name: file.name, progress: 0, status: FilesUtil.humanSize(file.size), state: 'uploading', xhr: null };
+          uploadStateMap.set(file.name, u);
+          syncUploadRow(u);
+
           if (file.size > maxUploadMb * 1024 * 1024) {
-            status.textContent = `Too big (max ${maxUploadMb} MB)`;
-            row.classList.add('failed');
+            u.status = `Too big (max ${maxUploadMb} MB)`;
+            u.state = 'failed';
+            syncUploadRow(u);
             continue;
           }
-          try {
-            const res = await uploadToProject(project, dir, file, (f) => {
-              bar.value = f;
-              status.textContent = `${Math.round(f * 100)}%`;
-            });
-            bar.value = 1;
-            status.textContent = res.renamed ? `Saved as ${res.name}` : 'Done';
-            row.classList.add('done');
+
+          const doUpload = async (ovMode) => {
+            const res = await uploadToProject(
+              project,
+              dir,
+              file,
+              (f) => {
+                u.progress = f;
+                u.status = `${Math.round(f * 100)}%`;
+                const row = $(`.files-upload-row[data-upload="${CSS.escape(file.name)}"]`, body);
+                if (row) {
+                  const bar = $('progress', row);
+                  const stEl = $('.files-upload-status', row);
+                  if (bar) bar.value = f;
+                  if (stEl) stEl.textContent = u.status;
+                }
+              },
+              { overwrite: ovMode, onXhr: (x) => { u.xhr = x; } },
+            );
+            u.progress = 1;
+            u.status = res.renamed ? `Saved as ${res.name}` : 'Done';
+            u.state = 'done';
+            syncUploadRow(u);
             ok++;
+          };
+
+          try {
+            await doUpload('ask');
           } catch (err) {
-            if (err instanceof AuthError) return handleErr(err);
-            status.textContent = err.message || 'Failed';
-            row.classList.add('failed');
+            if (err && err.exists) {
+              const choice = await promptOverwriteChoice(file.name);
+              if (choice === 'replace' || choice === 'keep') {
+                try {
+                  await doUpload(choice === 'replace' ? '1' : '0');
+                } catch (err2) {
+                  if (err2 instanceof AuthError) return handleErr(err2);
+                  u.status = err2.message || 'Failed';
+                  u.state = 'failed';
+                  syncUploadRow(u);
+                }
+              } else {
+                uploadStateMap.delete(file.name);
+                syncUploadRow(u);
+              }
+            } else {
+              if (err instanceof AuthError) return handleErr(err);
+              u.status = err.message || 'Failed';
+              u.state = 'failed';
+              syncUploadRow(u);
+            }
           }
         }
-        uploadRowsHtml = $$('.files-upload-row.failed', box).map((r) => r.outerHTML).join('');
         if (ok) {
           toast(ok === 1 ? 'File uploaded' : `${ok} files uploaded`);
           if (curPath === dir) await loadFolder(dir);
