@@ -1,3 +1,6 @@
+/* The hidden attribute always wins over component display rules (e.g. display:flex chips/banners). */
+[hidden] { display: none !important; }
+
 /* agents-dialpad UI
  * Thesis: pick up the line to an agent, send a message, read the reply comfortably.
  * Signature: the "live line", a hairline under the header that carries a pulse while an agent is working.
@@ -861,8 +864,13 @@ dialog.sheet.wide { width: min(94vw, 60rem); }
 .lock-overlay[hidden] {
   display: none !important;
 }
+/* The overlay is a <dialog> created closed on every mount; the display:flex above would otherwise
+   override the UA "dialog:not([open]) { display: none }" and cover the app with a dead lock screen. */
+dialog.lock-overlay:not([open]) {
+  display: none !important;
+}
 body.is-locked .shell,
-body.is-locked dialog {
+body.is-locked dialog:not(.lock-overlay) {
   visibility: hidden !important;
 }
 .lock-card {

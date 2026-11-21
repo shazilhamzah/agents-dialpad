@@ -1332,7 +1332,7 @@ async function openAppLock() {
     </div>
   `).join('');
 
-  const dlg = openSheet(`
+  const manageDlg = openSheet(`
     <h2>App lock</h2>
     <p class="lede">App lock is on. Locks after ${status.idle_minutes} minutes idle.</p>
     <div class="lock-creds-list">${credsHtml}</div>
@@ -1341,11 +1341,11 @@ async function openAppLock() {
       <button class="btn" type="button" data-close>Done</button>
     </div>
   `, 'App lock');
-  $('[data-close]', dlg).onclick = () => dlg.close();
+  $('[data-close]', manageDlg).onclick = () => manageDlg.close();
 
-  $('#btn-lock-add', dlg).onclick = async () => {
+  $('#btn-lock-add', manageDlg).onclick = async () => {
     try {
-      const addBtn = $('#btn-lock-add', dlg);
+      const addBtn = $('#btn-lock-add', manageDlg);
       addBtn.disabled = true;
       addBtn.textContent = 'Registering...';
       const optData = await postJSON('/lock/register/options', {
@@ -1378,24 +1378,24 @@ async function openAppLock() {
         sessionStorage.setItem('ag_unlock', verData.unlock);
       }
       toast('Passkey added');
-      dlg.close();
+      manageDlg.close();
       openAppLock();
     } catch (err) {
       if (err.name !== 'NotAllowedError') {
         toast(err.message || 'Registration failed');
       }
-      dlg.close();
+      manageDlg.close();
     }
   };
 
-  $$('[data-remove-cred]', dlg).forEach(btn => {
+  $$('[data-remove-cred]', manageDlg).forEach(btn => {
     btn.onclick = async () => {
       const cid = btn.dataset.removeCred;
       if (!confirm('Remove this passkey?')) return;
       try {
         await api('/lock/credentials/' + encodeURIComponent(cid), { method: 'DELETE' });
         toast('Passkey removed');
-        dlg.close();
+        manageDlg.close();
         openAppLock();
       } catch (err) {
         toast(err.message || 'Failed to remove passkey');
@@ -6425,7 +6425,7 @@ async function route() {
       promptUnlock();
     }
     getJSON('/lock/status').then((lk) => {
-      state.lockEnabled = !!lk.enabled;
+      state.lockEnabled = !!lk.enabled && lk.available !== false;   // never trap the user behind a lock the server cannot verify
       state.lockIdleMinutes = lk.idle_minutes || 5;
       if (state.lockEnabled) {
         try { localStorage.setItem('ag_lock_enabled', '1'); } catch {}
