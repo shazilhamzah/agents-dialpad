@@ -21,13 +21,15 @@ class Store:
             raise KeyError(chat_id)
         return self.dir / f"{chat_id}.json"
 
-    def create(self, provider: str, project: str, mode: str, model: str = "") -> dict:
+    def create(self, provider: str, project: str, mode: str, model: str = "", folder: str = "") -> dict:
         now = time.time()
+        clean_folder = FolderStore.normalize_path(folder) if folder and folder.strip() else ""
         chat = {
             "id": uuid.uuid4().hex,
             "title": "New chat",
             "provider": provider,
             "project": project,
+            "folder": clean_folder,
             "mode": mode,
             "model": model,  # "" = the CLI's default
             "session_id": None,
@@ -71,6 +73,7 @@ class Store:
                 continue
             item = {k: c.get(k) for k in ("id", "title", "provider", "project", "mode", "updated")}
             item["pinned"] = bool(c.get("pinned"))
+            item["folder"] = c.get("folder") or ""
             out.append(item)
         out.sort(key=lambda c: (not c["pinned"], -(c["updated"] or 0)))
         return out
@@ -122,8 +125,223 @@ class Store:
 
             item = {k: c.get(k) for k in ("id", "title", "provider", "project", "mode", "updated")}
             item["pinned"] = bool(c.get("pinned"))
+            item["folder"] = c.get("folder") or ""
             item["snippet"] = collapsed
             out.append(item)
 
         out.sort(key=lambda c: (not c["pinned"], -(c["updated"] or 0)))
         return out[:limit]
+
+    def rename_folder(self, project: str, old_name: str, new_name: str, collapse_descendants: bool = False) -> int:
+        """Update the folder (and optionally subfolders) on every chat in `project` matching `old_name`."""
+        updated = 0
+        prefix = old_name + "/"
+        for p in self.dir.glob("*.json"):
+            try:
+                c = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if c.get("project") != project:
+                continue
+            cur_folder = c.get("folder") or ""
+            if cur_folder == old_name:
+                c["folder"] = new_name
+                self.save(c)
+                updated += 1
+            elif cur_folder.startswith(prefix):
+                if collapse_descendants:
+                    c["folder"] = new_name
+                else:
+                    suffix = cur_folder[len(old_name):]
+                    c["folder"] = (new_name + suffix) if new_name else suffix.lstrip("/")
+                self.save(c)
+                updated += 1
+        return updated
+
+
+class FolderStore:
+    """<data>/folders.json: per-project logical nested subfolder paths (e.g. 'Backend/Auth')."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._mtime: tuple[int, int] | None = None
+        self._projects: dict[str, list[str]] = {}
+        self._load()
+
+    def _file_mtime(self) -> tuple[int, int] | None:
+        try:
+            st = self.path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _fresh(self) -> None:
+        if self._file_mtime() != self._mtime:
+            self._load()
+
+    def _load(self) -> None:
+        self._mtime = self._file_mtime()
+        if self.path.exists():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+                raw = data.get("projects") if isinstance(data, dict) else None
+                if isinstance(raw, dict):
+                    loaded: dict[str, list[str]] = {}
+                    for proj, folders in raw.items():
+                        if isinstance(proj, str) and isinstance(folders, list):
+                            cleaned: list[str] = []
+                            for f in folders:
+                                if isinstance(f, str):
+                                    try:
+                                        norm = self.normalize_path(f)
+                                    except ValueError:
+                                        continue
+                                    for anc in self._ancestors(norm):
+                                        cleaned.append(anc)
+                            if cleaned:
+                                loaded[proj] = sorted(dict.fromkeys(cleaned), key=str.lower)
+                    self._projects = loaded
+                    return
+            except (OSError, ValueError):
+                pass
+        self._projects = {}
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"projects": self._projects}, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+        self._mtime = self._file_mtime()
+
+    @staticmethod
+    def normalize_path(path: str) -> str:
+        raw_parts = path.replace("\\", "/").split("/")
+        parts: list[str] = []
+        for seg in raw_parts:
+            clean = " ".join(seg.split())
+            if not clean:
+                continue
+            if clean in (".", ".."):
+                raise ValueError("Invalid folder name")
+            if len(clean) > 60:
+                raise ValueError("Folder name must be 1 to 60 characters")
+            parts.append(clean)
+        if not parts:
+            raise ValueError("Folder name must be 1 to 60 characters")
+        joined = "/".join(parts)
+        if len(joined) > 200:
+            raise ValueError("Folder path is too long (max 200 characters)")
+        return joined
+
+    @staticmethod
+    def normalize_name(name: str) -> str:
+        return FolderStore.normalize_path(name)
+
+    @staticmethod
+    def _ancestors(path: str) -> list[str]:
+        parts = path.split("/")
+        return ["/".join(parts[: i + 1]) for i in range(len(parts))]
+
+    @staticmethod
+    def parent_of(path: str) -> str:
+        if "/" not in path:
+            return ""
+        return path.rsplit("/", 1)[0]
+
+    def _canonicalize_with_existing(self, existing: list[str], path: str) -> str:
+        by_lower = {f.lower(): f for f in existing}
+        parts = path.split("/")
+        resolved: list[str] = []
+        for i, part in enumerate(parts):
+            prefix = "/".join([*resolved, part])
+            match = by_lower.get(prefix.lower())
+            if match:
+                resolved = match.split("/")
+            else:
+                resolved.append(part)
+        return "/".join(resolved)
+
+    def list(self) -> dict[str, list[str]]:
+        self._fresh()
+        return {proj: list(folders) for proj, folders in self._projects.items() if folders}
+
+    def list_project(self, project: str) -> list[str]:
+        self._fresh()
+        return list(self._projects.get(project, []))
+
+    def create(self, project: str, name: str, parent: str = "") -> tuple[str, list[str]]:
+        self._fresh()
+        if parent and parent.strip():
+            parent_clean = self.normalize_path(parent)
+            leaf_clean = self.normalize_path(name)
+            clean = self.normalize_path(f"{parent_clean}/{leaf_clean}")
+        else:
+            clean = self.normalize_path(name)
+        existing = self._projects.get(project, [])
+        if any(f.lower() == clean.lower() for f in existing):
+            raise ValueError(f"Folder '{clean}' already exists")
+        canonical = self._canonicalize_with_existing(existing, clean)
+        updated = set(existing)
+        for anc in self._ancestors(canonical):
+            if not any(f.lower() == anc.lower() for f in updated):
+                updated.add(anc)
+        sorted_list = sorted(updated, key=str.lower)
+        self._projects[project] = sorted_list
+        self._save()
+        return canonical, list(sorted_list)
+
+    def ensure(self, project: str, name: str) -> str:
+        self._fresh()
+        clean = self.normalize_path(name)
+        existing = self._projects.get(project, [])
+        canonical = self._canonicalize_with_existing(existing, clean)
+        updated = set(existing)
+        changed = False
+        for anc in self._ancestors(canonical):
+            if not any(f.lower() == anc.lower() for f in updated):
+                updated.add(anc)
+                changed = True
+        if changed:
+            self._projects[project] = sorted(updated, key=str.lower)
+            self._save()
+        return canonical
+
+    def rename(self, project: str, old_name: str, new_name: str) -> tuple[str, list[str]]:
+        self._fresh()
+        old_clean = self.normalize_path(old_name)
+        new_clean = self.normalize_path(new_name)
+        if new_clean.lower().startswith(old_clean.lower() + "/"):
+            raise ValueError("Cannot move a folder inside itself")
+        existing = list(self._projects.get(project, []))
+        old_prefix = old_clean.lower() + "/"
+        kept = [f for f in existing if f.lower() != old_clean.lower() and not f.lower().startswith(old_prefix)]
+        if any(f.lower() == new_clean.lower() for f in kept):
+            raise ValueError(f"Folder '{new_clean}' already exists")
+        moved_children = [f for f in existing if f.lower().startswith(old_prefix)]
+        new_canonical = self._canonicalize_with_existing(kept, new_clean)
+        updated = set(kept)
+        for anc in self._ancestors(new_canonical):
+            if not any(f.lower() == anc.lower() for f in updated):
+                updated.add(anc)
+        for child in moved_children:
+            shifted = new_canonical + child[len(old_clean):]
+            if any(f.lower() == shifted.lower() for f in kept):
+                raise ValueError(f"Folder '{shifted}' already exists")
+            updated.add(shifted)
+        sorted_list = sorted(updated, key=str.lower)
+        self._projects[project] = sorted_list
+        self._save()
+        return new_canonical, list(sorted_list)
+
+    def delete(self, project: str, name: str) -> list[str]:
+        self._fresh()
+        clean = self.normalize_path(name)
+        existing = self._projects.get(project, [])
+        prefix = clean.lower() + "/"
+        updated = [f for f in existing if f.lower() != clean.lower() and not f.lower().startswith(prefix)]
+        if updated:
+            self._projects[project] = updated
+        else:
+            self._projects.pop(project, None)
+        self._save()
+        return list(updated)

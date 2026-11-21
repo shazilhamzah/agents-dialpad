@@ -212,6 +212,9 @@ def load() -> tuple[dict, str]:
     cfg.setdefault("schedules", [])
     cfg.setdefault("file_viewer", True)
     cfg.setdefault("file_viewer_deny", [])
+    cfg.setdefault("file_upload", True)
+    cfg.setdefault("file_upload_max_mb", 200)
+    cfg.setdefault("cloud_controls", True)
 
     token = os.environ.get("AG_TOKEN") or cfg.get("token")
     if token:

@@ -8,6 +8,7 @@ import json
 import logging
 import mimetypes
 import re
+import os
 import secrets
 import time
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ from starlette.responses import FileResponse, PlainTextResponse
 
 from pathlib import Path
 import sys
-from . import applock, config, desk, devices, export, files, gitview, pairing, push, quick, schedules, uploads
+from . import applock, cloud, config, desk, devices, export, files, gitview, pairing, push, quick, schedules, uploads
 
 # Browsers refuse ES modules (PDF.js is .mjs) unless they are served as JavaScript.
 # Windows can map .mjs to text/plain, so set it explicitly.
@@ -31,7 +32,7 @@ mimetypes.add_type("text/javascript", ".js")
 from .keepawake import KeepAwake
 from .providers import PLANNED, PROVIDERS
 from .runs import RunManager
-from .store import ID_RE, Store
+from .store import FolderStore, ID_RE, Store
 
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-\[\]/]{0,100}")  # never starts with '-': it is passed as an argument
 REQ_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
@@ -53,12 +54,29 @@ class NewChat(BaseModel):
     project: str
     mode: str = "readonly"
     model: str = ""
+    folder: str = Field(default="", max_length=200)
 
 
 class ChatPatch(BaseModel):
     model: str | None = None
     title: str | None = Field(default=None, max_length=80)
     pinned: bool | None = None
+    folder: str | None = Field(default=None, max_length=200)
+
+
+class FolderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    parent: str = Field(default="", max_length=200)
+
+
+class FolderRename(BaseModel):
+    old_name: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=200)
+
+
+class MakeDir(BaseModel):
+    path: str = Field(default="", max_length=1000)
+    name: str = Field(min_length=1, max_length=200)
 
 
 class NewMessage(BaseModel):
@@ -94,6 +112,10 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         cfg, token = config.load()
     keep_awake = keep_awake or KeepAwake(enabled=bool(cfg.get("keep_awake", True)))
     store = Store(config.DATA / "chats")
+    cloud_on = bool(cfg.get("cloud_controls", True))
+    if cloud_on:
+        cloud.probe_in_background()
+    folder_store = FolderStore(config.DATA / "folders.json")
     devs = devices.Devices(config.DATA / "devices.json")
     # A phone that subscribed with a device token stops getting pushes once that device is revoked (UI or CLI).
     subs = push.Subscriptions(config.DATA / "push.json", keep=lambda s: not s.get("device") or devs.known(s["device"]))
@@ -381,14 +403,18 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
                 if p["name"] not in disabled
             ],
             "projects": sorted(list(cfg["projects"]), key=lambda x: (x != "workspace", x.lower())),
+            "folders": folder_store.list(),
             "modes": modes(),
             "usage": runs.usage,
             "keep_awake": keep_awake.enabled,
+            "cloud": cloud.public(await asyncio.to_thread(cloud.info)) if cloud_on else None,
             "server_os": "windows" if sys.platform.startswith("win") else ("macos" if sys.platform == "darwin" else "linux"),
             "me": who,
             "has_schedules": len(valid_scheds) > 0,
             "disabled_agents": list(cfg.get("disabled_agents", [])),
             "file_viewer": bool(cfg.get("file_viewer", True)),
+            "file_upload": bool(cfg.get("file_viewer", True) and cfg.get("file_upload", True)),
+            "file_upload_max_mb": int(cfg.get("file_upload_max_mb", 200)),
         }
 
     @api.get("/pair")
@@ -493,7 +519,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         chats = store.search(q) if q else store.list()
         for c in chats:
             c["running"] = runs.active(c["id"]) is not None
-        return {"chats": chats, "usage": runs.usage}
+        return {"chats": chats, "folders": folder_store.list(), "usage": runs.usage}
 
     @api.get("/projects/{project}/desk-sessions")
     def get_desk_sessions(project: str):
@@ -540,7 +566,50 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         if body.mode == "ask" and not getattr(prov, "supports_ask", False):
             raise HTTPException(400, f"{prov.label} can't ask before commands yet")
         await check_model(prov, body.model)
-        return store.create(body.provider, body.project, body.mode, body.model)
+        clean_folder = " ".join(body.folder.split()) if body.folder else ""
+        if clean_folder:
+            try:
+                clean_folder = folder_store.ensure(body.project, clean_folder)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from None
+        return store.create(body.provider, body.project, body.mode, body.model, folder=clean_folder)
+
+    @api.get("/projects/{project}/folders")
+    def list_project_folders(project: str):
+        check_project_or_refresh(project, 404)
+        return {"folders": folder_store.list_project(project)}
+
+    @api.post("/projects/{project}/folders")
+    def create_project_folder(project: str, body: FolderCreate):
+        check_project_or_refresh(project, 404)
+        try:
+            name, folders = folder_store.create(project, body.name, parent=body.parent)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        return {"name": name, "folders": folders}
+
+    @api.patch("/projects/{project}/folders")
+    def rename_project_folder(project: str, body: FolderRename):
+        check_project_or_refresh(project, 404)
+        try:
+            old_clean = FolderStore.normalize_path(body.old_name)
+            new_name, folders = folder_store.rename(project, old_clean, body.name)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        moved = store.rename_folder(project, old_clean, new_name, collapse_descendants=False)
+        return {"name": new_name, "folders": folders, "moved": moved}
+
+    @api.delete("/projects/{project}/folders")
+    def delete_project_folder(project: str, name: str = Query(..., min_length=1, max_length=200)):
+        check_project_or_refresh(project, 404)
+        try:
+            clean = FolderStore.normalize_path(name)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        parent = FolderStore.parent_of(clean)
+        folders = folder_store.delete(project, clean)
+        moved = store.rename_folder(project, clean, parent, collapse_descendants=True)
+        return {"folders": folders, "moved": moved}
 
     quick_locks: dict[str, asyncio.Lock] = {}
 
@@ -619,6 +688,81 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
                     await res(scope, receive, send)
                 else:
                     raise
+
+    def writable_folder(project: str, path: str) -> tuple[Path, Path, tuple[str, ...]]:
+        """Return (project root, target folder, extra deny globs) for a phone write into a project folder."""
+        if not cfg.get("file_viewer", True) or not cfg.get("file_upload", True):
+            raise HTTPException(404, "File uploads are disabled")
+        check_project_or_refresh(project, 404)
+        root = Path(cfg["projects"][project])
+        deny = tuple(cfg.get("file_viewer_deny", ()))
+        try:
+            folder = files.resolve(root, path, data_dir=config.DATA, extra_deny=deny, allow_root=True)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        except FileNotFoundError:
+            raise HTTPException(404, "Folder not found") from None
+        if not folder.is_dir():
+            raise HTTPException(400, "That is not a folder")
+        return root, folder, deny
+
+    @api.put("/projects/{project}/files/upload")
+    async def upload_project_file(
+        project: str,
+        request: Request,
+        path: str = Query(default="", max_length=1000),
+        name: str = Query(..., min_length=1, max_length=200),
+        overwrite: int = Query(default=0),
+    ):
+        """Stream one file from the phone into a project folder. An existing file is kept unless overwrite=1."""
+        root, folder, deny = writable_folder(project, path)
+        limit = int(cfg.get("file_upload_max_mb", files.MAX_UPLOAD // (1024 * 1024))) * 1024 * 1024
+        too_big = f"That file is larger than {limit // (1024 * 1024)} MB"
+        try:
+            clean = files.clean_entry_name(name, deny)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        try:
+            declared = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            raise HTTPException(400, "Bad Content-Length") from None
+        if declared > limit:
+            raise HTTPException(413, too_big)
+        dest = folder / clean
+        if dest.is_dir():
+            raise HTTPException(409, "A folder with that name already exists here")
+        if not overwrite:
+            try:
+                dest = files.unique_child(folder, clean)
+            except ValueError as e:
+                raise HTTPException(409, str(e)) from None
+        tmp = folder / f".{clean}.{secrets.token_hex(4)}.part"
+        size = 0
+        try:
+            with open(tmp, "xb") as fh:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > limit:
+                        raise HTTPException(413, too_big)
+                    fh.write(chunk)
+            os.replace(tmp, dest)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        return {"name": dest.name, "path": files.rel_to(root, dest), "size": size, "renamed": dest.name != clean}
+
+    @api.post("/projects/{project}/files/mkdir")
+    async def make_project_dir(project: str, body: MakeDir):
+        root, folder, deny = writable_folder(project, body.path)
+        try:
+            clean = files.clean_entry_name(body.name, deny)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        dest = folder / clean
+        if dest.exists():
+            raise HTTPException(409, "Something with that name already exists here")
+        dest.mkdir()
+        return {"name": clean, "path": files.rel_to(root, dest)}
 
     @api.get("/projects/{project}/files")
     async def list_files_endpoint(project: str, path: str = Query(default="")):
@@ -1014,11 +1158,11 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
 
     @api.patch("/chats/{chat_id}")
     async def patch_chat(chat_id: str, body: ChatPatch):
-        """Change the model, title or pin state."""
+        """Change the model, title, pin state or folder."""
         chat = chat_or_404(chat_id)
         if body.model is not None:
-            if runs.active(chat_id):
-                raise HTTPException(409, "Wait for the current reply to finish before changing the model")
+            # Allowed mid-reply: the running reply keeps the model it started with, and the end-of-reply
+            # save re-reads the chat from disk, so this change is kept and applies from the next message.
             await check_model(PROVIDERS[chat["provider"]], body.model)
             chat["model"] = body.model
         if body.title is not None:
@@ -1028,11 +1172,23 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             chat["title"] = t
         if body.pinned is not None:
             chat["pinned"] = body.pinned
+        if body.folder is not None:
+            f = body.folder.strip()
+            if f:
+                try:
+                    f = folder_store.ensure(chat["project"], f)
+                except ValueError as e:
+                    raise HTTPException(400, str(e)) from None
+            else:
+                f = ""
+            chat["folder"] = f
         store.save(chat)
         out = {"model": chat.get("model", "")}
         if body.title is not None or body.pinned is not None:
             out["title"] = chat.get("title", "")
             out["pinned"] = bool(chat.get("pinned", False))
+        if body.folder is not None:
+            out["folder"] = chat.get("folder") or ""
         return out
 
     @api.get("/chats/{chat_id}/export")
@@ -1105,6 +1261,24 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             raise HTTPException(400, str(e))
         run = runs.start(chat, text, attachments=paths)
         return {"run_id": run.id}
+
+    @api.post("/cloud/deallocate")
+    async def cloud_deallocate():
+        """Stop running replies, then ask Azure to deallocate the VM this server runs on."""
+        c = await asyncio.to_thread(cloud.info) if cloud_on else None
+        if not c:
+            raise HTTPException(404, "Not running on a cloud VM")
+        if not c["can_deallocate"]:
+            raise HTTPException(409, "This VM has no managed identity allowed to deallocate it")
+        for run in list(runs.runs.values()):
+            if not run.done:
+                run.stopped = True
+                run.kill()
+        try:
+            await asyncio.to_thread(cloud.deallocate, c)
+        except cloud.CloudError as e:
+            raise HTTPException(502, str(e)) from None
+        return {"ok": True, "name": c["name"]}
 
     @api.post("/chats/{chat_id}/stop")
     async def stop(chat_id: str):

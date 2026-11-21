@@ -645,9 +645,11 @@ def test_stop_ends_a_running_reply(env):
         time.sleep(1.5)
         assert client.get(f"/api/chats/{cid}", headers=h).json()["running"] is True
         assert client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "again"}).status_code == 409
-        assert client.patch(f"/api/chats/{cid}", headers=h, json={"model": "claude-haiku-5-5"}).status_code == 409
+        # Changing the model mid-reply is allowed and survives the end-of-reply save
+        assert client.patch(f"/api/chats/{cid}", headers=h, json={"model": "claude-haiku-5-5"}).status_code == 200
         client.post(f"/api/chats/{cid}/stop", headers=h)
         wait_until_idle(client, h, cid)
+        assert client.get(f"/api/chats/{cid}", headers=h).json()["model"] == "claude-haiku-5-5"
         with client.stream("GET", f"/api/chats/{cid}/stream?start=0", headers=h) as r:
             events = [json.loads(line) for line in r.iter_lines() if line and '"ping"' not in line]
         assert events[-1] == {"type": "done", "is_error": False, "stopped": True}
@@ -768,16 +770,20 @@ def test_rename_validates_the_title(env):
         assert r.json()["title"] == "Valid Title"
 
 
-def test_model_change_is_still_refused_while_running(env):
+def test_model_change_while_running_applies_from_next_message(env, calls):
     client, h = env()
     with client:
         cid = new_chat(client, h)
         client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "SLOW"})
         time.sleep(1)
         r = client.patch(f"/api/chats/{cid}", headers=h, json={"model": "claude-haiku-5-5"})
-        assert r.status_code == 409
+        assert r.status_code == 200
+        assert "claude-haiku-5-5" not in calls()[-1]["argv"]            # the running reply keeps its model
         client.post(f"/api/chats/{cid}/stop", headers=h)
         wait_until_idle(client, h, cid)
+        assert client.get(f"/api/chats/{cid}", headers=h).json()["model"] == "claude-haiku-5-5"
+        turn(client, h, cid, "next")
+        assert "claude-haiku-5-5" in calls()[-1]["argv"]
 
 
 def test_pinned_chats_come_first(env):

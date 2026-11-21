@@ -141,6 +141,9 @@ Everything lives in `config.json` in the data folder (see [`config.example.json`
 | `app_lock_idle_minutes` | Inactivity minutes before an unlocked session expires and the app locks again (default 5). |
 | `file_viewer` | Enable read-only project file browsing and previews from the phone. Default `true`. |
 | `file_viewer_deny` | Extra glob patterns to deny viewing and listing (e.g. `["*.secret"]`). Default `[]`. |
+| `file_upload` | Allow uploading files and creating folders in project folders from the Files browser on the phone. Needs `file_viewer`. Default `true`. |
+| `file_upload_max_mb` | Largest single file the phone may upload into a project folder, in MB. Default `200`. |
+| `cloud_controls` | When the server runs on an Azure VM, show a Cloud badge and a "Deallocate now" button on the phone (needs a managed identity with Virtual Machine Contributor on the VM; see `agents_dialpad/cloud.py`). Hidden automatically on a normal computer. Default `true`. |
 
 ### Access token
 

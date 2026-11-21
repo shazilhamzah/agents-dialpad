@@ -379,3 +379,51 @@ def list_dir(
         "entries": all_entries,
         "truncated": truncated,
     }
+
+
+MAX_UPLOAD = 200 * 1024 * 1024
+_CONTROL = {chr(c) for c in range(32)} | {"\x7f"}
+
+
+def clean_entry_name(name: str, extra_deny: tuple[str, ...] = ()) -> str:
+    """Validate one file or folder name typed or picked on the phone and return it trimmed.
+
+    Raises ValueError for anything that could escape the folder, hide in .git, or land on the secrets denylist.
+    """
+    if not isinstance(name, str):
+        raise ValueError("Invalid name")
+    clean = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not clean or clean in (".", ".."):
+        raise ValueError("Name cannot be empty")
+    if len(clean) > 200:
+        raise ValueError("Name is too long (200 characters max)")
+    if any(ch in _CONTROL for ch in clean) or any(ch in clean for ch in ':*?"<>|'):
+        raise ValueError("Name contains characters that are not allowed")
+    if clean.endswith("."):
+        raise ValueError("Name cannot end with a dot")
+    if clean.split(".")[0].upper() in RESERVED_NAMES:
+        raise ValueError("That name is reserved")
+    if clean.lower() == ".git":
+        raise ValueError("That name is reserved")
+    if is_denied(clean, extra_deny):
+        raise ValueError("Files with that name are hidden from the phone, so they cannot be uploaded")
+    return clean
+
+
+def unique_child(folder: Path, name: str) -> Path:
+    """Return folder/name, or 'stem (2).ext', 'stem (3).ext'... if it already exists."""
+    dest = folder / name
+    if not dest.exists():
+        return dest
+    stem, ext = os.path.splitext(name)
+    if stem.startswith(".") and not ext:  # dotfile like ".bashrc"
+        stem, ext = name, ""
+    for n in range(2, 1000):
+        cand = folder / f"{stem} ({n}){ext}"
+        if not cand.exists():
+            return cand
+    raise ValueError("Too many files with that name")
+
+
+def rel_to(root: Path, target: Path) -> str:
+    return target.resolve().relative_to(root.resolve()).as_posix()

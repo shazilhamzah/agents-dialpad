@@ -11,13 +11,24 @@ const LS = {
   del(k) { try { localStorage.removeItem(k); } catch { /* ignore */ } },
 };
 function toast(msg) {
-  const t = $('#toast'); t.textContent = msg; t.classList.add('show');
+  let t = $('#toast');
+  if (!t) {   // it lived inside a dialog that has since been removed
+    t = document.createElement('div');
+    t.id = 'toast'; t.setAttribute('role', 'status'); t.setAttribute('aria-live', 'polite');
+  }
+  // Over an open modal <dialog>, only content inside the dialog is visible, so move the toast there.
+  const dlgs = $$('dialog[open]');
+  const host = dlgs.length ? dlgs[dlgs.length - 1] : document.body;
+  if (t.parentNode !== host) host.appendChild(t);
+  t.textContent = msg; t.classList.add('show');
   clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 3200);
 }
 
 /* One icon family: 24px grid, 1.75 stroke, round caps. Decorative, so hidden from screen readers. */
 const ICON = {
   plus: '<path d="M12 5v14M5 12h14"/>',
+  cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+  upload: '<path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>',
   back: '<path d="m15 18-6-6 6-6"/>',
   gauge: '<path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/>',
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
@@ -30,6 +41,7 @@ const ICON = {
   warn: '<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/>',
   term: '<path d="m4 17 6-6-6-6M12 19h8"/>',
   chev: '<path d="m6 9 6 6 6-6"/>',
+  chevRight: '<path d="m9 18 6-6-6-6"/>',
   chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
   qr: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM21 14v.01M14 21h.01M17 21h4v-4"/>',
   pin: '<path d="M12 17v5M9 10.76V6h6v4.76l2 2.24v2H7v-2z"/><path d="M9 6V3h6v3"/>',
@@ -45,6 +57,7 @@ const ICON = {
   lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   fingerprint: '<path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 3M14 13.12c0 2.38 0 6.38-1 8.88M2 12a10 10 0 0 1 18-6M2 16a14.66 14.66 0 0 1 3-4M22 12A10 10 0 0 0 12 2a10 10 0 0 0-6.88 2.77M17 13.5a6 6 0 0 0-5-5.5M19 17.5a14 14 0 0 0 .5-3.5M6 21a10 10 0 0 1-.5-3.5c0-1.78.33-3.5 1-5"/>',
   folder: '<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2z"/>',
+  folderPlus: '<path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
   image: '<rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
   pdf: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><path d="M9 17v-4h1.5a1.5 1.5 0 0 1 0 3H9"/>',
   code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
@@ -70,6 +83,30 @@ let token = LS.get('ag_token');
   }
 }
 class AuthError extends Error {}
+/* Reads (GET) get a time limit, so a stopped server fails fast instead of hanging; writes may run long (quick
+   commands) and live streams bring their own signal. Any network failure becomes a plain-language error:
+   Tailscale off, no signal, or the cloud machine is stopped. */
+const API_TIMEOUT_MS = 30000;
+function unreachableError() {
+  const cloud = state.info && state.info.cloud;
+  return new Error(cloud
+    ? `Can't reach ${cloud.name}. Check that Tailscale is on and the cloud machine is started.`
+    : "Can't reach Dialpad. Check your connection and that Tailscale is on.");
+}
+async function netFetch(url, opts = {}) {
+  if (opts.signal || (opts.method && opts.method !== 'GET')) {
+    try { return await fetch(url, opts); } catch (e) { if (e.name === 'AbortError') throw e; throw unreachableError(); }
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), API_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...opts, signal: ctrl.signal });
+  } catch (e) {
+    throw unreachableError();
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function api(path, opts = {}) {
   const unlock = sessionStorage.getItem('ag_unlock');
   const headers = {
@@ -78,7 +115,7 @@ async function api(path, opts = {}) {
     ...(opts.headers || {}),
     ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
   };
-  const r = await fetch('/api' + path, { ...opts, headers });
+  const r = await netFetch('/api' + path, { ...opts, headers });
   if (r.status === 401) throw new AuthError();
   if (r.status === 423) {
     await promptUnlock();
@@ -87,7 +124,7 @@ async function api(path, opts = {}) {
       ...headers,
       ...(newUnlock ? { 'X-Unlock': newUnlock } : {}),
     };
-    const r2 = await fetch('/api' + path, { ...opts, headers: retryHeaders });
+    const r2 = await netFetch('/api' + path, { ...opts, headers: retryHeaders });
     if (r2.status === 401) throw new AuthError();
     if (!r2.ok) {
       let msg = r2.statusText;
@@ -145,8 +182,25 @@ const postJSON = async (p, b) => (await api(p, { method: 'POST', body: JSON.stri
 function forgetToken() { LS.del('ag_token'); token = null; }
 
 /* ===================== state ===================== */
+function loadCollapsedSet(key) {
+  try {
+    const raw = LS.get(key);
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr : []);
+  } catch { return new Set(); }
+}
+function saveCollapsedSet(key, set) {
+  try { LS.set(key, JSON.stringify([...set])); } catch { /* ignore */ }
+}
+function folderKey(project, folder) {
+  return JSON.stringify([project, folder]);
+}
+
 const state = {
   chats: [],
+  folders: {},
+  collapsedProjects: loadCollapsedSet('ag_collapsed_projects'),
+  collapsedFolders: loadCollapsedSet('ag_collapsed_folders'),
   sig: '',
   loadingChatId: null,
   info: null,
@@ -320,28 +374,168 @@ function confirmSheet({ title, body, confirm, danger }) {
 }
 
 let menuAnchor = null;
+function closeSubmenu() {
+  const sm = $('#submenu');
+  if (sm) sm.remove();
+  const m = $('#menu');
+  if (m) $$('button[aria-expanded="true"]', m).forEach((b) => b.setAttribute('aria-expanded', 'false'));
+}
 function closeMenu() {
+  closeSubmenu();
   const m = $('#menu'); if (!m) return;
   if (menuAnchor) menuAnchor.setAttribute('aria-expanded', 'false');
   menuAnchor = null;
   m.remove(); document.removeEventListener('pointerdown', onOutside, true);
 }
-function onOutside(e) { if (!e.target.closest('#menu') && !(menuAnchor && menuAnchor.contains(e.target))) closeMenu(); }
+function onOutside(e) {
+  if (!e.target.closest('#menu') && !e.target.closest('#submenu') && !(menuAnchor && menuAnchor.contains(e.target))) {
+    closeMenu();
+  }
+}
+function openSubmenu(triggerBtn, parentMenu, spec) {
+  closeSubmenu();
+  const cfg = typeof spec === 'function' ? spec() : spec;
+  if (!cfg) return;
+  const sub = document.createElement('div');
+  sub.id = 'submenu';
+  sub.className = 'submenu';
+  sub.setAttribute('role', 'menu');
+
+  const items = cfg.items || [];
+  const rowsHtml = items.map((it, i) => `
+    <button type="button" role="menuitemcheckbox" aria-checked="${it.checked ? 'true' : 'false'}" class="submenu-opt${it.checked ? ' is-checked' : ''}" data-sub-i="${i}" style="--depth:${it.depth || 0}">
+      <span class="sub-box${it.checked ? ' is-checked' : ''}" aria-hidden="true">${it.checked ? icon('check') : ''}</span>
+      <span class="submenu-label">${esc(it.label)}</span>
+    </button>`).join('');
+  const footerHtml = cfg.footer
+    ? `<div class="submenu-sep"></div><button type="button" role="menuitem" class="submenu-footer" data-sub-footer>${icon(cfg.footer.icon || 'plus')}<span>${esc(cfg.footer.label)}</span></button>`
+    : '';
+  sub.innerHTML = `<button type="button" class="submenu-back" hidden>${icon('back')}<span>${esc(cfg.label || 'Back')}</span></button>${rowsHtml}${footerHtml}`;
+  (triggerBtn.closest('dialog[open]') || document.body).appendChild(sub);
+
+  const mRect = parentMenu.getBoundingClientRect();
+  const bRect = triggerBtn.getBoundingClientRect();
+  const sRect = sub.getBoundingClientRect();
+  const gap = 6;
+  const fitsRight = mRect.right + gap + sRect.width <= window.innerWidth - 8;
+  const fitsLeft = mRect.left - gap - sRect.width >= 8;
+
+  if (fitsRight) {
+    sub.style.left = (mRect.right + gap) + 'px';
+    sub.style.top = Math.max(8, Math.min(bRect.top - 6, window.innerHeight - sRect.height - 8)) + 'px';
+  } else if (fitsLeft) {
+    sub.style.left = (mRect.left - sRect.width - gap) + 'px';
+    sub.style.top = Math.max(8, Math.min(bRect.top - 6, window.innerHeight - sRect.height - 8)) + 'px';
+  } else {
+    $('.submenu-back', sub).hidden = false;
+    const w = Math.min(window.innerWidth - 16, Math.max(mRect.width, 232));
+    sub.style.width = w + 'px';
+    sub.style.left = Math.max(8, Math.min(mRect.left, window.innerWidth - w - 8)) + 'px';
+    const nextRect = sub.getBoundingClientRect();
+    sub.style.top = Math.max(8, Math.min(mRect.top, window.innerHeight - nextRect.height - 8)) + 'px';
+  }
+
+  triggerBtn.setAttribute('aria-expanded', 'true');
+  sub.addEventListener('click', (e) => {
+    const back = e.target.closest('.submenu-back');
+    if (back) {
+      closeSubmenu();
+      triggerBtn.focus();
+      return;
+    }
+    const opt = e.target.closest('[data-sub-i]');
+    if (opt) {
+      closeMenu();
+      items[+opt.dataset.subI].run();
+      return;
+    }
+    const ftr = e.target.closest('[data-sub-footer]');
+    if (ftr && cfg.footer) {
+      closeMenu();
+      cfg.footer.run();
+    }
+  });
+  sub.addEventListener('keydown', (e) => {
+    const btns = [...sub.querySelectorAll('button:not([hidden])')];
+    const i = btns.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') { e.preventDefault(); btns[(i + 1) % btns.length]?.focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); btns[(i - 1 + btns.length) % btns.length]?.focus(); }
+    else if (e.key === 'ArrowLeft' || e.key === 'Escape') { e.preventDefault(); closeSubmenu(); triggerBtn.focus(); }
+    else if (e.key === 'Tab') closeMenu();
+  });
+  return sub;
+}
 function openMenu(anchor, items) {
   closeMenu();
   menuAnchor = anchor;
   const menu = document.createElement('div');
   menu.id = 'menu'; menu.className = 'menu'; menu.setAttribute('role', 'menu');
-  menu.innerHTML = items.map((it, i) =>
-    `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? 'danger' : ''}">${icon(it.icon)}<span>${esc(it.label)}</span></button>`).join('');
-  anchor.closest('.bar').appendChild(menu);
+  menu.innerHTML = items.map((it, i) => {
+    const arrow = it.submenu ? `<span class="menu-arrow">${icon('chevRight')}</span>` : '';
+    const subAttr = it.submenu ? ' aria-haspopup="menu" aria-expanded="false"' : '';
+    return `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? 'danger' : ''}"${subAttr}>${icon(it.icon)}<span>${esc(it.label)}</span>${arrow}</button>`;
+  }).join('');
+  const bar = anchor.closest('.bar');
+  if (bar) {
+    bar.appendChild(menu);
+  } else {
+    // Inside a modal <dialog> (file viewers), the page behind is inert and drawn under the dialog's top
+    // layer, so a menu attached to <body> would be invisible and untappable. Attach it to the dialog.
+    (anchor.closest('dialog[open]') || document.body).appendChild(menu);
+    const rect = anchor.getBoundingClientRect();
+    menu.style.position = 'fixed';
+    menu.style.right = Math.max(8, window.innerWidth - rect.right) + 'px';
+    menu.style.left = 'auto';
+    menu.style.top = (rect.bottom + 4) + 'px';
+    const mRect = menu.getBoundingClientRect();
+    if (mRect.bottom > window.innerHeight - 8) {
+      menu.style.top = Math.max(8, rect.top - mRect.height - 4) + 'px';
+    }
+  }
   anchor.setAttribute('aria-expanded', 'true');
   const btns = [...menu.querySelectorAll('button')]; btns[0].focus();
-  menu.addEventListener('click', (e) => { const b = e.target.closest('[data-i]'); if (b) { closeMenu(); items[+b.dataset.i].run(); } });
+  let hoverTimer = null;
+  menu.addEventListener('pointerover', (e) => {
+    if (e.pointerType === 'touch') return;
+    const b = e.target.closest('[data-i]');
+    if (!b) return;
+    clearTimeout(hoverTimer);
+    const item = items[+b.dataset.i];
+    if (item && item.submenu) {
+      hoverTimer = setTimeout(() => {
+        if ($('#menu') === menu) openSubmenu(b, menu, item.submenu);
+      }, 80);
+    } else {
+      hoverTimer = setTimeout(() => closeSubmenu(), 120);
+    }
+  });
+  menu.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-i]');
+    if (!b) return;
+    const item = items[+b.dataset.i];
+    if (item && item.submenu) {
+      if (b.getAttribute('aria-expanded') === 'true') closeSubmenu();
+      else {
+        const sub = openSubmenu(b, menu, item.submenu);
+        sub?.querySelector('button:not([hidden])')?.focus();
+      }
+      return;
+    }
+    closeMenu();
+    item.run();
+  });
   menu.addEventListener('keydown', (e) => {
     const i = btns.indexOf(document.activeElement);
     if (e.key === 'ArrowDown') { e.preventDefault(); btns[(i + 1) % btns.length].focus(); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); btns[(i - 1 + btns.length) % btns.length].focus(); }
+    else if (e.key === 'ArrowRight') {
+      const item = i >= 0 ? items[i] : null;
+      if (item && item.submenu) {
+        e.preventDefault();
+        const sub = openSubmenu(btns[i], menu, item.submenu);
+        sub?.querySelector('button:not([hidden])')?.focus();
+      }
+    }
     else if (e.key === 'Escape') { e.preventDefault(); closeMenu(); anchor.focus(); }
     else if (e.key === 'Tab') closeMenu();
   });
@@ -403,7 +597,7 @@ function mountShell() {
   app.innerHTML = `<div class="shell" data-view="list" data-running="false" data-side-collapsed="${savedCollapsed ? 'true' : 'false'}">
     <aside class="side" aria-label="Chats">
       <header class="bar">
-        <div class="titles"><h1 class="brand"><img src="/logo-mark.svg" alt="" width="24" height="24"><span>Dialpad</span></h1></div>
+        <div class="titles"><h1 class="brand"><img src="/logo-mark.svg" alt="" width="24" height="24"><span>Dialpad</span></h1><button class="cloud-chip" id="cloud-chip" type="button" hidden></button></div>
         <button class="icon-btn" id="btn-sched" type="button" aria-label="Schedules" style="display:none">${icon('clock')}</button>
         <button class="icon-btn" id="btn-limits" type="button" aria-label="Usage limits">${icon('gauge')}</button>
         <button class="icon-btn" id="btn-side-more" type="button" aria-label="More" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
@@ -419,8 +613,9 @@ function mountShell() {
   $('#btn-sched').onclick = openSchedules;
   $('#btn-limits').onclick = openLimits;
   $('#btn-side-more').onclick = (e) => { if ($('#menu')) return closeMenu(); openMenu(e.currentTarget, sideMenuItems()); };
-  $('#btn-new').onclick = openNewChat;
+  $('#btn-new').onclick = () => openNewChat();
   $('#btn-side-hide').onclick = () => toggleSidebar(true);
+  bindSidebarEvents();
   const qInput = $('#q');
   let qTimer = null;
   qInput.oninput = () => {
@@ -440,6 +635,7 @@ function mountShell() {
   renderList();
   loadInfo().then((info) => {
     if ($('#btn-sched')) $('#btn-sched').style.display = (info && info.has_schedules) ? '' : 'none';
+    renderCloudChip(info);
     renderList();
     updateHeader();
   }).catch(() => {});   // agent + model names for the list and header
@@ -539,7 +735,63 @@ function sideMenuItems() {
   if (state.info && state.info.has_schedules) {
     items.push({ icon: 'clock', label: 'Schedules', run: openSchedules });
   }
+  if (state.info && state.info.cloud) {
+    items.push({ icon: 'cloud', label: 'Cloud machine', run: openCloud });
+  }
   return items;
+}
+
+/* ===================== cloud machine ===================== */
+/* Shown only when the server runs on a cloud VM (the server detects it; on a laptop info.cloud is null). */
+function renderCloudChip(info) {
+  const chip = $('#cloud-chip');
+  if (!chip) return;
+  const c = info && info.cloud;
+  chip.hidden = !c;
+  if (!c) return;
+  chip.innerHTML = `${icon('cloud')}<span>Cloud</span>`;
+  chip.title = `Running on ${c.name} (${c.location})`;
+  chip.setAttribute('aria-label', `Running on cloud machine ${c.name}. Open cloud controls`);
+  chip.onclick = openCloud;
+}
+
+function openCloud() {
+  const c = state.info && state.info.cloud;
+  if (!c) return;
+  const provider = c.provider === 'azure' ? 'Azure' : c.provider;
+  const idle = c.idle_minutes ? `<p class="note">It also deallocates itself after ${esc(String(c.idle_minutes))} minutes with nothing running.</p>` : '';
+  const action = c.can_deallocate
+    ? `<button class="btn danger" type="button" id="btn-cloud-dealloc" style="width:100%">Deallocate now</button>`
+    : `<p class="note">This VM has no managed identity allowed to deallocate it, so stop it from the ${esc(provider)} portal.</p>`;
+  const dlg = openSheet(`<h2>Cloud machine</h2>
+    <p class="lede">Dialpad is running on a ${esc(provider)} virtual machine, not on your computer.</p>
+    <dl class="cloud-facts">
+      <dt>Machine</dt><dd>${esc(c.name)}</dd>
+      <dt>Region</dt><dd>${esc(c.location)}</dd>
+      <dt>Size</dt><dd>${esc(c.size)}</dd>
+    </dl>
+    <p class="note">Deallocating stops compute billing. Your files, chats and logins stay on the disk. Start it again from the ${esc(provider)} portal or mobile app; Dialpad comes back by itself about a minute later.</p>
+    ${idle}
+    ${action}
+    <div class="actions"><button class="btn secondary" type="button" data-close>Close</button></div>`, 'Cloud machine');
+  $('[data-close]', dlg).onclick = () => dlg.close();
+  const btn = $('#btn-cloud-dealloc', dlg);
+  if (!btn) return;
+  btn.onclick = async () => {
+    const ok = await confirmSheet({
+      title: `Deallocate ${c.name}?`,
+      body: 'Any reply that is still running is stopped. Dialpad goes offline until you start the machine again.',
+      confirm: 'Deallocate',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await postJSON('/cloud/deallocate', {});
+    } catch (e) { return handleErr(e); }
+    openSheet(`<h2>Shutting down</h2>
+      <p class="lede">${esc(c.name)} is deallocating. Dialpad will stop answering in a moment.</p>
+      <p class="note">To work again, start the machine from the ${esc(provider)} portal or mobile app, wait about a minute, then reopen Dialpad.</p>`, 'Shutting down');
+  };
 }
 async function openDevices() {
   let data;
@@ -1022,10 +1274,202 @@ async function openAppLock() {
   });
 }
 
+function toggleProjectCollapsed(project) {
+  if (state.collapsedProjects.has(project)) state.collapsedProjects.delete(project);
+  else state.collapsedProjects.add(project);
+  saveCollapsedSet('ag_collapsed_projects', state.collapsedProjects);
+  renderList();
+}
+
+function toggleFolderCollapsed(project, folder) {
+  const k = folderKey(project, folder);
+  if (state.collapsedFolders.has(k)) state.collapsedFolders.delete(k);
+  else state.collapsedFolders.add(k);
+  saveCollapsedSet('ag_collapsed_folders', state.collapsedFolders);
+  renderList();
+}
+
+function expandFolderAncestors(project, folderPath) {
+  state.collapsedProjects.delete(project);
+  saveCollapsedSet('ag_collapsed_projects', state.collapsedProjects);
+  if (!folderPath) return;
+  const parts = folderPath.split('/').filter(Boolean);
+  let acc = '';
+  for (const part of parts) {
+    acc = acc ? `${acc}/${part}` : part;
+    state.collapsedFolders.delete(folderKey(project, acc));
+  }
+  saveCollapsedSet('ag_collapsed_folders', state.collapsedFolders);
+}
+
+function moveToSubmenuConfig(chat) {
+  const proj = (chat.project && chat.project.trim()) || '';
+  const { groupChatsByProject, flattenFolderTree } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
+  let flatFolders = [];
+  if (proj && groupChatsByProject && flattenFolderTree) {
+    const projChats = state.chats.filter((c) => !c.pinned && ((c.project && c.project.trim()) || 'General') === proj);
+    const grouped = groupChatsByProject(projChats, { [proj]: state.folders[proj] || [] });
+    const pg = grouped.projects.find((p) => p.project === proj);
+    if (pg) flatFolders = flattenFolderTree(pg.folders);
+  }
+  const curFolder = chat.folder || '';
+  return {
+    label: 'Move to',
+    items: [
+      {
+        label: 'No folder (project root)',
+        checked: !curFolder,
+        depth: 0,
+        run: () => moveChatFolderApi(chat.id, ''),
+      },
+      ...flatFolders.map((f) => ({
+        label: f.name,
+        checked: curFolder === f.path,
+        depth: f.depth,
+        run: () => {
+          expandFolderAncestors(proj, f.path);
+          moveChatFolderApi(chat.id, f.path);
+        },
+      })),
+    ],
+    footer: proj ? {
+      icon: 'folderPlus',
+      label: 'New folder',
+      run: () => openCreateFolder(proj, '', (newPath) => {
+        expandFolderAncestors(proj, newPath);
+        return moveChatFolderApi(chat.id, newPath);
+      }),
+    } : null,
+  };
+}
+
+function bindSidebarEvents() {
+  const list = $('#chat-list');
+  if (!list || list.dataset.bound) return;
+  list.dataset.bound = '1';
+
+  let draggedChat = null;
+
+  list.addEventListener('click', (e) => {
+    const toggleProj = e.target.closest('[data-toggle-project]');
+    if (toggleProj) {
+      e.preventDefault();
+      toggleProjectCollapsed(toggleProj.dataset.toggleProject);
+      return;
+    }
+    const newFolderBtn = e.target.closest('[data-new-folder]');
+    if (newFolderBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openCreateFolder(newFolderBtn.dataset.newFolder, newFolderBtn.dataset.parentFolder || '');
+      return;
+    }
+    const toggleFolderBtn = e.target.closest('[data-toggle-folder]');
+    if (toggleFolderBtn) {
+      e.preventDefault();
+      toggleFolderCollapsed(toggleFolderBtn.dataset.toggleFolderProj, toggleFolderBtn.dataset.toggleFolder);
+      return;
+    }
+    const folderMenuBtn = e.target.closest('[data-folder-menu]');
+    if (folderMenuBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      if ($('#menu') && menuAnchor === folderMenuBtn) return closeMenu();
+      const proj = folderMenuBtn.dataset.folderMenuProj;
+      const folder = folderMenuBtn.dataset.folderMenu;
+      openMenu(folderMenuBtn, [
+        { icon: 'folderPlus', label: 'New subfolder', run: () => openCreateFolder(proj, folder) },
+        { icon: 'plus', label: 'New chat in folder', run: () => openNewChat({ project: proj, folder }) },
+        { icon: 'edit', label: 'Rename folder', run: () => openRenameFolder(proj, folder) },
+        { icon: 'trash', label: 'Delete folder', danger: true, run: () => deleteFolder(proj, folder) },
+      ]);
+      return;
+    }
+    const chatMenuBtn = e.target.closest('[data-chat-menu]');
+    if (chatMenuBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      if ($('#menu') && menuAnchor === chatMenuBtn) return closeMenu();
+      const chat = state.chats.find((c) => c.id === chatMenuBtn.dataset.chatMenu);
+      if (!chat) return;
+      openMenu(chatMenuBtn, [
+        { icon: 'folder', label: 'Move to', submenu: () => moveToSubmenuConfig(chat) },
+        { icon: 'edit', label: 'Rename', run: () => renameChat(chat) },
+        { icon: 'pin', label: chat.pinned ? 'Unpin' : 'Pin', run: () => togglePin(chat) },
+        { icon: 'trash', label: 'Delete chat', danger: true, run: () => deleteChat(chat) },
+      ]);
+    }
+  });
+
+  list.addEventListener('dragstart', (e) => {
+    const item = e.target.closest('[data-chat-id]');
+    if (!item) return;
+    draggedChat = {
+      id: item.dataset.chatId,
+      project: item.dataset.project,
+      folder: item.dataset.folder || '',
+    };
+    item.classList.add('is-dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', draggedChat.id);
+    }
+  });
+
+  list.addEventListener('dragend', () => {
+    draggedChat = null;
+    $$('.is-dragging', list).forEach((el) => el.classList.remove('is-dragging'));
+    $$('.is-drop-target', list).forEach((el) => el.classList.remove('is-drop-target'));
+  });
+
+  list.addEventListener('dragover', (e) => {
+    if (!draggedChat) return;
+    const dropEl = e.target.closest('[data-drop-project]');
+    if (!dropEl) return;
+    const targetProj = dropEl.dataset.dropProject;
+    const targetFolder = dropEl.dataset.dropFolder || '';
+    if (targetProj !== draggedChat.project || targetFolder === draggedChat.folder) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    $$('.is-drop-target', list).forEach((el) => {
+      if (el !== dropEl) el.classList.remove('is-drop-target');
+    });
+    dropEl.classList.add('is-drop-target');
+  });
+
+  list.addEventListener('dragleave', (e) => {
+    const dropEl = e.target.closest('[data-drop-project]');
+    if (!dropEl) return;
+    if (!dropEl.contains(e.relatedTarget)) {
+      dropEl.classList.remove('is-drop-target');
+    }
+  });
+
+  list.addEventListener('drop', (e) => {
+    const dropEl = e.target.closest('[data-drop-project]');
+    $$('.is-drop-target', list).forEach((el) => el.classList.remove('is-drop-target'));
+    if (!draggedChat || !dropEl) return;
+    const targetProj = dropEl.dataset.dropProject;
+    const targetFolder = dropEl.dataset.dropFolder || '';
+    if (targetProj !== draggedChat.project || targetFolder === draggedChat.folder) return;
+    e.preventDefault();
+    const chatId = draggedChat.id;
+    draggedChat = null;
+    state.collapsedProjects.delete(targetProj);
+    saveCollapsedSet('ag_collapsed_projects', state.collapsedProjects);
+    if (targetFolder) {
+      state.collapsedFolders.delete(folderKey(targetProj, targetFolder));
+      saveCollapsedSet('ag_collapsed_folders', state.collapsedFolders);
+    }
+    moveChatFolderApi(chatId, targetFolder);
+  });
+}
+
 function renderList() {
   const list = $('#chat-list'); if (!list) return;
   if (state.query) return;
-  if (!state.chats.length) {
+  const hasFolders = state.folders && Object.values(state.folders).some((fs) => Array.isArray(fs) && fs.length);
+  if (!state.chats.length && !hasFolders) {
     list.innerHTML = `<div class="empty">
       ${icon('chat')}
       <p><b>No chats yet</b></p>
@@ -1033,32 +1477,79 @@ function renderList() {
       <button class="btn primary phone-only" id="empty-new" type="button">Start a chat</button>
     </div>`;
     const btn = $('#empty-new');
-    if (btn) btn.onclick = openNewChat;
+    if (btn) btn.onclick = () => openNewChat();
     return;
   }
   const activeId = (cur && cur.chat.id) || state.loadingChatId;
-  const chatRow = (c, showProject = false) => `
-    <a class="chat-row" href="#/c/${c.id}"${c.id === activeId ? ' aria-current="page"' : ''}>
-      <span class="t"><span class="title">${esc(c.title)}</span>
-      <span class="meta">${esc(providerLabel(c.provider))}${showProject && c.project ? ` · ${esc(c.project)}` : ''} · ${esc(timeAgo(c.updated))}</span></span>
-      ${c.pinned ? `<span class="pin-badge" aria-hidden="true">${icon('pin')}</span>` : ''}
-      ${c.running ? '<span class="dot" role="img" aria-label="Running"></span>' : ''}
-    </a>`;
+  const chatRow = (c, showProject = false, depth = 0) => `
+    <div class="chat-item${depth > 0 ? ' in-folder' : ''}${c.id === activeId ? ' is-active' : ''}" data-chat-id="${esc(c.id)}" data-project="${esc((c.project && c.project.trim()) || 'General')}" data-folder="${esc(c.folder || '')}" draggable="true" style="--depth:${depth}">
+      <a class="chat-row" href="#/c/${c.id}"${c.id === activeId ? ' aria-current="page"' : ''}>
+        <span class="t"><span class="title">${esc(c.title)}</span>
+        <span class="meta">${esc(providerLabel(c.provider))}${showProject && c.project ? ` · ${esc(c.project)}` : ''}${showProject && c.folder ? ` / ${esc(c.folder)}` : ''} · ${esc(timeAgo(c.updated))}</span></span>
+        ${c.pinned ? `<span class="pin-badge" aria-hidden="true">${icon('pin')}</span>` : ''}
+        ${c.running ? '<span class="dot" role="img" aria-label="Running"></span>' : ''}
+      </a>
+      <button class="icon-btn row-more" type="button" aria-label="Chat options" aria-haspopup="menu" aria-expanded="false" data-chat-menu="${esc(c.id)}">${icon('more')}</button>
+    </div>`;
 
-  const pinned = state.chats.filter((c) => c.pinned);
-  const unpinned = state.chats.filter((c) => !c.pinned);
+  const renderFolderNode = (proj, node, depth = 0) => {
+    const isFolderCollapsed = state.collapsedFolders.has(folderKey(proj, node.path));
+    let out = `<div class="folder-section${isFolderCollapsed ? ' is-collapsed' : ''}" data-project="${esc(proj)}" data-folder="${esc(node.path)}" style="--depth:${depth}">
+      <div class="folder-header" data-drop-project="${esc(proj)}" data-drop-folder="${esc(node.path)}">
+        <button class="folder-toggle" type="button" aria-expanded="${!isFolderCollapsed}" data-toggle-folder-proj="${esc(proj)}" data-toggle-folder="${esc(node.path)}">
+          <span class="sec-chev">${icon('chev')}</span>
+          <span class="folder-ico">${icon('folder')}</span>
+          <span class="sec-name">${esc(node.name)}</span>
+          <span class="sec-count">${node.totalCount}</span>
+        </button>
+        <button class="icon-btn sec-action folder-add-sub" type="button" aria-label="New subfolder in ${esc(node.name)}" title="New subfolder" data-new-folder="${esc(proj)}" data-parent-folder="${esc(node.path)}">${icon('folderPlus')}</button>
+        <button class="icon-btn sec-action" type="button" aria-label="Folder options for ${esc(node.name)}" aria-haspopup="menu" aria-expanded="false" data-folder-menu-proj="${esc(proj)}" data-folder-menu="${esc(node.path)}">${icon('more')}</button>
+      </div>`;
+    if (!isFolderCollapsed) {
+      out += '<div class="folder-body">';
+      for (const child of node.folders) {
+        out += renderFolderNode(proj, child, depth + 1);
+      }
+      out += node.chats.map((c) => chatRow(c, false, depth + 1)).join('');
+      if (!node.folders.length && !node.chats.length) {
+        out += `<div class="folder-empty" style="--depth:${depth}">Empty folder</div>`;
+      }
+      out += '</div>';
+    }
+    out += '</div>';
+    return out;
+  };
+
+  const { groupChatsByProject } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
+  const grouped = groupChatsByProject
+    ? groupChatsByProject(state.chats, state.folders)
+    : { pinned: state.chats.filter((c) => c.pinned), projects: [] };
+
   let html = '';
-  if (pinned.length) {
-    html += `<div class="chat-sec-label">${icon('pin')}<span>Pinned</span></div>` + pinned.map((c) => chatRow(c, true)).join('');
+  if (grouped.pinned.length) {
+    html += `<div class="chat-sec-label">${icon('pin')}<span>Pinned</span></div>` + grouped.pinned.map((c) => chatRow(c, true, 0)).join('');
   }
-  const groups = new Map();
-  for (const c of unpinned) {
-    const proj = (c.project && c.project.trim()) || 'General';
-    if (!groups.has(proj)) groups.set(proj, []);
-    groups.get(proj).push(c);
-  }
-  for (const [proj, chats] of groups) {
-    html += `<div class="chat-sec-label">${icon('folder')}<span>${esc(proj)}</span></div>` + chats.map((c) => chatRow(c, false)).join('');
+  for (const pg of grouped.projects) {
+    const proj = pg.project;
+    const isProjCollapsed = state.collapsedProjects.has(proj);
+    html += `<div class="proj-section${isProjCollapsed ? ' is-collapsed' : ''}" data-project="${esc(proj)}">
+      <div class="proj-header" data-drop-project="${esc(proj)}" data-drop-folder="">
+        <button class="proj-toggle" type="button" aria-expanded="${!isProjCollapsed}" data-toggle-project="${esc(proj)}">
+          <span class="sec-chev">${icon('chev')}</span>
+          <span class="sec-name">${esc(proj)}</span>
+          <span class="sec-count">${pg.totalCount}</span>
+        </button>
+        <button class="icon-btn sec-action" type="button" aria-label="New folder in ${esc(proj)}" title="New folder" data-new-folder="${esc(proj)}">${icon('folderPlus')}</button>
+      </div>`;
+    if (!isProjCollapsed) {
+      html += '<div class="proj-body">';
+      for (const fg of pg.folders) {
+        html += renderFolderNode(proj, fg, 0);
+      }
+      html += pg.rootChats.map((c) => chatRow(c, false, 0)).join('');
+      html += '</div>';
+    }
+    html += '</div>';
   }
   list.innerHTML = html;
 }
@@ -1071,36 +1562,42 @@ function renderSearchResults(results) {
   }
   const activeId = (cur && cur.chat.id) || state.loadingChatId;
   list.innerHTML = results.map((c) => `
-    <a class="chat-row" href="#/c/${c.id}"${c.id === activeId ? ' aria-current="page"' : ''}>
-      <span class="t"><span class="title">${esc(c.title)}</span>
-      ${c.snippet ? `<span class="snip">${esc(c.snippet)}</span>` : ''}
-      <span class="meta">${esc(providerLabel(c.provider))} · ${esc(c.project)} · ${esc(timeAgo(c.updated))}</span></span>
-      ${c.pinned ? `<span class="pin-badge" aria-hidden="true">${icon('pin')}</span>` : ''}
-      ${c.running ? '<span class="dot" role="img" aria-label="Running"></span>' : ''}
-    </a>`).join('');
+    <div class="chat-item${c.id === activeId ? ' is-active' : ''}">
+      <a class="chat-row" href="#/c/${c.id}"${c.id === activeId ? ' aria-current="page"' : ''}>
+        <span class="t"><span class="title">${esc(c.title)}</span>
+        ${c.snippet ? `<span class="snip">${esc(c.snippet)}</span>` : ''}
+        <span class="meta">${esc(providerLabel(c.provider))} · ${esc(c.project)}${c.folder ? ` / ${esc(c.folder)}` : ''} · ${esc(timeAgo(c.updated))}</span></span>
+        ${c.pinned ? `<span class="pin-badge" aria-hidden="true">${icon('pin')}</span>` : ''}
+        ${c.running ? '<span class="dot" role="img" aria-label="Running"></span>' : ''}
+      </a>
+    </div>`).join('');
 }
 
 async function refreshList() {
   if (!$('.shell') || state.query) return;
   try {
     const d = await getJSON('/chats');
+    const folders = d.folders || {};
     const runningId = cur && cur.live ? cur.chat.id : null;
     const { chatListSignature } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
-    const sig = chatListSignature ? chatListSignature(d.chats, runningId) : JSON.stringify(d.chats);
+    const sig = chatListSignature ? chatListSignature(d.chats, runningId, folders) : JSON.stringify(d);
     if (sig !== state.sig) {
       state.sig = sig;
       state.chats = d.chats;
+      state.folders = folders;
       try {
         const summary = d.chats.map((c) => ({
           id: c.id,
           title: c.title,
           updated: c.updated,
           project: c.project,
+          folder: c.folder || '',
           provider: c.provider,
           pinned: !!c.pinned,
           running: !!c.running,
         }));
         localStorage.setItem('ag_cached_chats', JSON.stringify(summary));
+        localStorage.setItem('ag_cached_folders', JSON.stringify(folders));
       } catch {}
       renderList();
       if (!cur) showEmptyPane();
@@ -1128,8 +1625,13 @@ const modelOptions = (p, selected) => (p ? p.models : []).map((m) =>
   `<option value="${esc(m.id)}"${m.id === selected ? ' selected' : ''}>${esc(m.label)}</option>`).join('');
 
 /* ===================== sheets: new chat, model, limits ===================== */
-async function openNewChat() {
-  let info; try { info = await loadInfo(); } catch (e) { return handleErr(e); }
+async function openNewChat(opts = {}) {
+  let info = state.info;
+  if (info) loadInfo().catch(() => {});  // keep the list fresh without making the button wait on the network
+  else { try { info = await loadInfo(); } catch (e) { return handleErr(e); } }
+  if (info.folders) state.folders = info.folders;
+  const initProj = opts.project || (cur && cur.chat && cur.chat.project) || info.projects[0] || '';
+  const initFolder = opts.folder || '';
   const isUsable = (p) => p.available && (!p.status || p.status.state === 'ready' || p.status.state === 'unknown');
   const usable = info.providers.filter(isUsable);
   const first = usable[0] || info.providers[0];
@@ -1158,12 +1660,36 @@ async function openNewChat() {
     <label for="n-model" id="lbl-model">Model</label>
     <select id="n-model">${modelOptions(first, '')}</select>
     <label for="n-proj">Project folder</label>
-    <select id="n-proj">${info.projects.map((p) => `<option${(cur && cur.chat && cur.chat.project === p) ? ' selected' : ''}>${esc(p)}</option>`).join('')}</select>
+    <select id="n-proj">${info.projects.map((p) => `<option${initProj === p ? ' selected' : ''}>${esc(p)}</option>`).join('')}</select>
+    <div id="n-folder-wrap">
+      <label for="n-folder">Subfolder</label>
+      <select id="n-folder"></select>
+    </div>
     <label for="n-mode">Permissions</label>
     <select id="n-mode">${firstModes.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</select>
     <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button><button class="btn" type="submit" id="n-go">Start</button></div>
     <button class="btn secondary" type="button" id="btn-continue-desk" style="width: 100%; margin-top: 12px;" ${isClaude ? '' : 'hidden'}>Continue a desktop session</button>
   </form>`, 'New chat');
+  const syncNewChatFolders = (proj, selectedFolder = '') => {
+    const folders = (state.folders && state.folders[proj]) || [];
+    const wrap = $('#n-folder-wrap', dlg);
+    const sel = $('#n-folder', dlg);
+    const allPaths = selectedFolder && !folders.includes(selectedFolder) ? [...folders, selectedFolder] : folders;
+    const { groupChatsByProject, flattenFolderTree } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
+    let flat = allPaths.map((f) => ({ name: f, path: f, depth: 0 }));
+    if (groupChatsByProject && flattenFolderTree && allPaths.length) {
+      const grouped = groupChatsByProject([], { [proj]: allPaths });
+      const pg = grouped.projects.find((p) => p.project === proj);
+      if (pg) flat = flattenFolderTree(pg.folders);
+    }
+    wrap.hidden = !flat.length;
+    sel.innerHTML = `<option value="">None (project root)</option>` + flat.map((f) => {
+      const pad = '\u00A0\u00A0'.repeat(f.depth);
+      return `<option value="${esc(f.path)}"${f.path === selectedFolder ? ' selected' : ''}>${pad}${esc(f.name)}</option>`;
+    }).join('');
+  };
+  syncNewChatFolders(initProj, initFolder);
+  $('#n-proj', dlg).onchange = () => syncNewChatFolders($('#n-proj', dlg).value, '');
   $('[data-close]', dlg).onclick = () => dlg.close();
   $('#n-prov', dlg).onchange = () => {
     const val = $('#n-prov', dlg).value;
@@ -1185,13 +1711,21 @@ async function openNewChat() {
     const prov = $('#n-prov', dlg).value;
     const project = $('#n-proj', dlg).value;
     const mode = $('#n-mode', dlg).value;
+    const folder = $('#n-folder', dlg).value || '';
     try {
       const chat = await postJSON('/chats', {
         provider: prov,
         model: $('#n-model', dlg).value,
         project,
         mode,
+        folder,
       });
+      if (folder) {
+        state.collapsedProjects.delete(project);
+        saveCollapsedSet('ag_collapsed_projects', state.collapsedProjects);
+        state.collapsedFolders.delete(folderKey(project, folder));
+        saveCollapsedSet('ag_collapsed_folders', state.collapsedFolders);
+      }
       dlg.close();
       location.hash = '#/c/' + chat.id;
       refreshList();
@@ -1263,7 +1797,6 @@ async function openContinueDesk(info, initialProj, initialMode) {
 
 async function openModelPicker() {
   if (!cur) return;
-  if (cur.live) return toast('Wait for the reply to finish first');
   let info; try { info = state.info || await loadInfo(); } catch (e) { return handleErr(e); }
   const chat = cur.chat, p = info.providers.find((x) => x.name === chat.provider);
   const dlg = openSheet(`<form id="f-model"><h2>Model</h2>
@@ -1492,6 +2025,7 @@ function createChatView(chat, els) {
           if (this.els.msgs) {
             const addedH = this.els.msgs.scrollHeight - prevH;
             this.els.msgs.scrollTop = prevTop + addedH;
+            if (this.stick) this.scrollToEnd(false);
           }
 
           if (nextEnd > 0) scheduleChunk();
@@ -1748,6 +2282,9 @@ async function openChat(id, approvalReq) {
       scrollToApproval(approvalReq);
     } else {
       cur.scrollToEnd(true);
+      requestAnimationFrame(() => {
+        if (cur) cur.scrollToEnd(true);
+      });
     }
     renderList();
     if (chat.running) cur.attach();
@@ -1896,8 +2433,9 @@ function buildPane(chat) {
   $('#btn-more').onclick = (e) => {
     if ($('#menu')) return closeMenu();
     const items = [
-      { icon: 'edit', label: 'Rename', run: renameChat },
-      { icon: 'pin', label: cur.chat.pinned ? 'Unpin' : 'Pin', run: togglePin },
+      { icon: 'folder', label: 'Move to', submenu: () => moveToSubmenuConfig(cur.chat) },
+      { icon: 'edit', label: 'Rename', run: () => renameChat() },
+      { icon: 'pin', label: cur.chat.pinned ? 'Unpin' : 'Pin', run: () => togglePin() },
       { icon: 'download', label: 'Export as Markdown', run: exportChat },
       { icon: 'diff', label: 'Changes', run: openChanges },
     ];
@@ -1947,7 +2485,7 @@ function updateHeader(chat) {
   const c = chat || (cur && cur.chat);
   if (!c || !$('#title')) return;
   $('#title').textContent = c.title;
-  $('#sub').textContent = `${providerLabel(c.provider)} · ${c.project} · ${MODE_TEXT[c.mode] || c.mode}`;
+  $('#sub').textContent = `${providerLabel(c.provider)} · ${c.project}${c.folder ? ` / ${c.folder}` : ''} · ${MODE_TEXT[c.mode] || c.mode}`;
   const ml = $('#model-label');
   if (ml) ml.textContent = modelLabel(c.provider, c.model || '');
 }
@@ -1979,9 +2517,9 @@ function openContinueDeskCmd() {
   $('#btn-copy-desk', dlg).onclick = () => copyText(cmd, $('#btn-copy-desk', dlg));
 }
 
-async function renameChat() {
-  if (!cur) return;
-  const chat = cur.chat;
+async function renameChat(target) {
+  const chat = target || (cur && cur.chat);
+  if (!chat) return;
   const dlg = openSheet(`<form id="f-rename"><h2>Rename chat</h2>
     <label for="r-title">Chat name</label>
     <input id="r-title" type="text" maxlength="80" value="${esc(chat.title)}" required autofocus autocomplete="off">
@@ -2006,23 +2544,174 @@ async function renameChat() {
     try {
       const r = await getJSON('/chats/' + chat.id, { method: 'PATCH', body: JSON.stringify({ title: val }) });
       chat.title = r.title;
+      if (cur && cur.chat.id === chat.id) {
+        cur.chat.title = r.title;
+        updateHeader();
+      }
       dlg.close();
-      updateHeader();
       refreshList();
     } catch (err) { go.removeAttribute('aria-busy'); handleErr(err); }
   };
 }
 
-async function togglePin() {
-  if (!cur) return;
-  const chat = cur.chat;
+async function togglePin(target) {
+  const chat = target || (cur && cur.chat);
+  if (!chat) return;
   const next = !chat.pinned;
   try {
     const r = await getJSON('/chats/' + chat.id, { method: 'PATCH', body: JSON.stringify({ pinned: next }) });
     chat.pinned = r.pinned;
+    if (cur && cur.chat.id === chat.id) cur.chat.pinned = r.pinned;
     toast(r.pinned ? 'Pinned' : 'Unpinned');
     refreshList();
   } catch (err) { handleErr(err); }
+}
+
+async function moveChatFolderApi(chatId, folder) {
+  try {
+    const r = await getJSON('/chats/' + encodeURIComponent(chatId), {
+      method: 'PATCH',
+      body: JSON.stringify({ folder }),
+    });
+    const actualFolder = r.folder || '';
+    const item = state.chats.find((c) => c.id === chatId);
+    if (item) item.folder = actualFolder;
+    if (cur && cur.chat.id === chatId) {
+      cur.chat.folder = actualFolder;
+      updateHeader();
+    }
+    toast(actualFolder ? `Moved to ${actualFolder}` : 'Moved to project root');
+    await refreshList();
+  } catch (err) {
+    handleErr(err);
+  }
+}
+
+async function openCreateFolder(project, parentFolder = '', onCreated = null) {
+  const loc = parentFolder ? `${project} / ${parentFolder}` : project;
+  const title = parentFolder ? 'New subfolder' : 'New folder';
+  const dlg = openSheet(`<form id="f-new-folder"><h2>${title}</h2>
+    <p class="lede">In: ${esc(loc)}</p>
+    <label for="cf-name">Folder name</label>
+    <input id="cf-name" type="text" maxlength="200" placeholder="e.g. Bugfixes" required autofocus autocomplete="off">
+    <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button><button class="btn" type="submit" id="cf-go">Create</button></div></form>`, title);
+  $('[data-close]', dlg).onclick = () => dlg.close();
+  const input = $('#cf-name', dlg);
+  if (input) requestAnimationFrame(() => input.focus());
+  $('#f-new-folder', dlg).onsubmit = async (e) => {
+    e.preventDefault();
+    const name = $('#cf-name', dlg).value.trim();
+    if (!name) return;
+    const go = $('#cf-go', dlg);
+    go.setAttribute('aria-busy', 'true');
+    try {
+      const res = await postJSON(`/projects/${encodeURIComponent(project)}/folders`, { name, parent: parentFolder });
+      state.folders[project] = res.folders || [];
+      expandFolderAncestors(project, res.name);
+      dlg.close();
+      if (onCreated) {
+        await onCreated(res.name);
+      } else {
+        toast(parentFolder ? 'Subfolder created' : 'Folder created');
+        refreshList();
+      }
+    } catch (err) {
+      go.removeAttribute('aria-busy');
+      handleErr(err);
+    }
+  };
+}
+
+async function openRenameFolder(project, folderPath) {
+  const slash = folderPath.lastIndexOf('/');
+  const parent = slash >= 0 ? folderPath.slice(0, slash) : '';
+  const leaf = slash >= 0 ? folderPath.slice(slash + 1) : folderPath;
+  const dlg = openSheet(`<form id="f-ren-folder"><h2>Rename folder</h2>
+    <p class="lede">In: ${esc(parent ? `${project} / ${parent}` : project)}</p>
+    <label for="rf-name">Folder name</label>
+    <input id="rf-name" type="text" maxlength="60" value="${esc(leaf)}" required autofocus autocomplete="off">
+    <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button><button class="btn" type="submit" id="rf-go">Save</button></div></form>`, 'Rename folder');
+  $('[data-close]', dlg).onclick = () => dlg.close();
+  const input = $('#rf-name', dlg);
+  if (input) requestAnimationFrame(() => { input.focus(); input.select(); });
+  $('#f-ren-folder', dlg).onsubmit = async (e) => {
+    e.preventDefault();
+    const nextLeaf = $('#rf-name', dlg).value.trim();
+    if (!nextLeaf) return;
+    if (nextLeaf.includes('/') || nextLeaf.includes('\\')) {
+      return toast('Folder name cannot contain slashes');
+    }
+    const nextPath = parent ? `${parent}/${nextLeaf}` : nextLeaf;
+    if (nextPath === folderPath) return dlg.close();
+    const go = $('#rf-go', dlg);
+    go.setAttribute('aria-busy', 'true');
+    try {
+      const res = await getJSON(`/projects/${encodeURIComponent(project)}/folders`, {
+        method: 'PATCH',
+        body: JSON.stringify({ old_name: folderPath, name: nextPath }),
+      });
+      const updatedCollapsed = new Set();
+      for (const k of state.collapsedFolders) {
+        try {
+          const [kp, kf] = JSON.parse(k);
+          if (kp === project && (kf === folderPath || kf.startsWith(folderPath + '/'))) {
+            updatedCollapsed.add(folderKey(project, res.name + kf.slice(folderPath.length)));
+          } else {
+            updatedCollapsed.add(k);
+          }
+        } catch { updatedCollapsed.add(k); }
+      }
+      state.collapsedFolders = updatedCollapsed;
+      saveCollapsedSet('ag_collapsed_folders', state.collapsedFolders);
+      if (cur && cur.chat.project === project && cur.chat.folder && (cur.chat.folder === folderPath || cur.chat.folder.startsWith(folderPath + '/'))) {
+        cur.chat.folder = res.name + cur.chat.folder.slice(folderPath.length);
+        updateHeader();
+      }
+      dlg.close();
+      toast('Folder renamed');
+      refreshList();
+    } catch (err) {
+      go.removeAttribute('aria-busy');
+      handleErr(err);
+    }
+  };
+}
+
+async function deleteFolder(project, folderPath) {
+  const slash = folderPath.lastIndexOf('/');
+  const parent = slash >= 0 ? folderPath.slice(0, slash) : '';
+  const leaf = slash >= 0 ? folderPath.slice(slash + 1) : folderPath;
+  const ok = await confirmSheet({
+    title: `Delete folder “${leaf}”?`,
+    body: parent
+      ? `Sessions and subfolders inside move back to “${parent}”.`
+      : 'Sessions inside stay in the project (moved back to project root).',
+    confirm: 'Delete folder',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await getJSON(`/projects/${encodeURIComponent(project)}/folders?name=${encodeURIComponent(folderPath)}`, { method: 'DELETE' });
+    const nextCollapsed = new Set();
+    for (const k of state.collapsedFolders) {
+      try {
+        const [kp, kf] = JSON.parse(k);
+        if (!(kp === project && (kf === folderPath || kf.startsWith(folderPath + '/')))) {
+          nextCollapsed.add(k);
+        }
+      } catch { nextCollapsed.add(k); }
+    }
+    state.collapsedFolders = nextCollapsed;
+    saveCollapsedSet('ag_collapsed_folders', state.collapsedFolders);
+    if (cur && cur.chat.project === project && cur.chat.folder && (cur.chat.folder === folderPath || cur.chat.folder.startsWith(folderPath + '/'))) {
+      cur.chat.folder = parent;
+      updateHeader();
+    }
+    toast('Folder deleted');
+    refreshList();
+  } catch (err) {
+    handleErr(err);
+  }
 }
 
 async function openQuickCommands() {
@@ -2256,39 +2945,90 @@ async function openChanges() {
 }
 
 /* ===================== file browser & viewer ===================== */
+/* Upload one file into a project folder. XHR (not fetch) so a slow phone connection shows real progress. */
+function uploadToProject(project, dirPath, file, onProgress, retried = false) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const url = `/api/projects/${encodeURIComponent(project)}/files/upload?path=${encodeURIComponent(dirPath)}&name=${encodeURIComponent(file.name)}`;
+    xhr.open('PUT', url);
+    xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+    const unlock = sessionStorage.getItem('ag_unlock');
+    if (unlock) xhr.setRequestHeader('X-Unlock', unlock);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
+    xhr.onerror = () => reject(new Error('Upload failed: connection lost'));
+    xhr.onload = async () => {
+      if (xhr.status === 401) return reject(new AuthError());
+      if (xhr.status === 423 && !retried) {
+        try {
+          await promptUnlock();
+          resolve(await uploadToProject(project, dirPath, file, onProgress, true));
+        } catch (e) { reject(e); }
+        return;
+      }
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch { /* not json */ }
+      if (xhr.status < 200 || xhr.status >= 300) return reject(new Error((data && data.detail) || xhr.statusText || 'Upload failed'));
+      resolve(data || {});
+    };
+    xhr.send(file);
+  });
+}
+
+/* Hand a downloaded blob to the user. iOS only allows navigator.share() during a fresh tap, and by the
+   time a fetch finishes that tap has expired (NotAllowedError); <a download> on a blob URL also does nothing
+   in a Home Screen app. So if the immediate share is refused, offer a sheet whose button shares in a new tap. */
+async function deliverBlob(blob, name) {
+  const file = new File([blob], name, { type: blob.type || 'application/octet-stream' });
+  const canShareFile = !!(navigator.share && navigator.canShare && navigator.canShare({ files: [file] }));
+  if (canShareFile) {
+    try {
+      await navigator.share({ files: [file], title: name });
+      return;
+    } catch (err) {
+      if (err.name === 'AbortError') return;
+      if (err.name === 'NotAllowedError') return offerShareSheet(file);
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+function offerShareSheet(file) {
+  const dlg = openSheet(`<h2>${esc(file.name)}</h2><p class="lede">Ready. Tap Save to keep it in Files or send it to another app.</p>
+    <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button>
+    <button class="btn primary" type="button" data-share>${icon('download')} Save / Share</button></div>`, 'Save file');
+  $('[data-share]', dlg).onclick = () => {
+    // Called synchronously inside the tap so iOS treats it as user-initiated.
+    navigator.share({ files: [file], title: file.name })
+      .then(() => dlg.close())
+      .catch((err) => { if (err.name !== 'AbortError') handleErr(err); });
+  };
+}
+
 async function saveFile(project, path, name, btn) {
-  let origText = '';
+  let origHtml = '';
   if (btn) {
-    origText = btn.textContent;
+    origHtml = btn.innerHTML;   // icon-only buttons (the ⋯ menu) would lose their SVG with textContent
     btn.disabled = true;
     btn.textContent = 'Preparing…';
   }
   try {
     const res = await api(`/projects/${encodeURIComponent(project)}/files/content?path=${encodeURIComponent(path)}&download=1`);
     const blob = await res.blob();
-    const file = new File([blob], name, { type: blob.type || 'application/octet-stream' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: name });
-        return;
-      } catch (err) {
-        if (err.name === 'AbortError') return;
-      }
-    }
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    await deliverBlob(blob, name);
   } catch (e) {
     handleErr(e);
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.textContent = origText;
+      btn.innerHTML = origHtml;
     }
   }
 }
@@ -4192,6 +4932,9 @@ async function openFiles(initialPath) {
     else setTimeout(prefetch, 50);
   }
 
+  const canWrite = !!(state.info && state.info.file_upload);
+  const maxUploadMb = (state.info && state.info.file_upload_max_mb) || 200;
+  let uploadRowsHtml = '';  // failed upload rows survive a re-render so the reason stays visible
   const dlg = openSheet('<h2>Files</h2><p class="lede">Loading…</p>', 'Project files');
   dlg.classList.add('wide');
   const body = $('.sheet-body', dlg);
@@ -4291,9 +5034,18 @@ async function openFiles(initialPath) {
           <div class="files-crumbs-bar">
             ${backBtnHtml}
             <div class="files-crumbs">${crumbsHtml}</div>
+            ${canWrite ? `<button type="button" class="btn secondary icon-btn" id="btn-files-mkdir" aria-label="New folder here" title="New folder">${icon('folderPlus')}</button>
+            <button type="button" class="btn secondary icon-btn" id="btn-files-upload" aria-label="Upload files here" title="Upload files here">${icon('upload')}</button>` : ''}
             <button type="button" class="btn secondary icon-btn" id="btn-files-refresh" aria-label="Refresh folder">${icon('refresh')}</button>
           </div>
         </div>
+        ${canWrite ? `<form class="files-mkdir" id="files-mkdir" hidden>
+          <input type="text" id="files-mkdir-name" maxlength="200" placeholder="New folder name" aria-label="New folder name" autocomplete="off">
+          <button class="btn" type="submit">Create</button>
+          <button class="btn secondary" type="button" id="files-mkdir-cancel">Cancel</button>
+        </form>
+        <input type="file" id="files-upload-input" multiple hidden>
+        <div class="files-uploads" id="files-uploads" aria-live="polite">${uploadRowsHtml}</div>` : ''}
         ${liveNotice}
         ${truncationNotice}
         <input type="search" class="files-filter ${data.truncated ? 'prominent' : ''}" placeholder="Filter current folder…" value="${esc(filterQuery)}" aria-label="Filter current folder">
@@ -4309,6 +5061,7 @@ async function openFiles(initialPath) {
       if (refreshBtn) {
         refreshBtn.onclick = () => loadFolder(curPath);
       }
+      if (canWrite) wireWriteControls();
       $$('.crumb-btn', body).forEach((btn) => {
         btn.onclick = () => loadFolder(btn.dataset.path);
       });
@@ -4351,6 +5104,70 @@ async function openFiles(initialPath) {
       $('#btn-files-close', body).onclick = () => dlg.close();
     }
 
+    function wireWriteControls() {
+      const form = $('#files-mkdir', body);
+      const nameInput = $('#files-mkdir-name', body);
+      $('#btn-files-mkdir', body).onclick = () => {
+        form.hidden = !form.hidden;
+        if (!form.hidden) nameInput.focus();
+      };
+      $('#files-mkdir-cancel', body).onclick = () => { form.hidden = true; nameInput.value = ''; };
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const name = nameInput.value.trim();
+        if (!name) return;
+        try {
+          const res = await postJSON(`/projects/${encodeURIComponent(project)}/files/mkdir`, { path: curPath, name });
+          toast('Folder created');
+          uploadRowsHtml = '';
+          loadFolder(res.path);
+        } catch (err) { handleErr(err); }
+      };
+      const picker = $('#files-upload-input', body);
+      $('#btn-files-upload', body).onclick = () => picker.click();
+      picker.onchange = async () => {
+        const picked = Array.from(picker.files || []);
+        picker.value = '';
+        if (!picked.length) return;
+        const dir = curPath;
+        const box = $('#files-uploads', body);
+        box.innerHTML = '';
+        let ok = 0;
+        for (const file of picked) {
+          const row = document.createElement('div');
+          row.className = 'files-upload-row';
+          row.innerHTML = `<span class="files-upload-name">${esc(file.name)}</span><progress max="1" value="0"></progress><span class="files-upload-status">${esc(FilesUtil.humanSize(file.size))}</span>`;
+          box.appendChild(row);
+          const bar = $('progress', row);
+          const status = $('.files-upload-status', row);
+          if (file.size > maxUploadMb * 1024 * 1024) {
+            status.textContent = `Too big (max ${maxUploadMb} MB)`;
+            row.classList.add('failed');
+            continue;
+          }
+          try {
+            const res = await uploadToProject(project, dir, file, (f) => {
+              bar.value = f;
+              status.textContent = `${Math.round(f * 100)}%`;
+            });
+            bar.value = 1;
+            status.textContent = res.renamed ? `Saved as ${res.name}` : 'Done';
+            row.classList.add('done');
+            ok++;
+          } catch (err) {
+            if (err instanceof AuthError) return handleErr(err);
+            status.textContent = err.message || 'Failed';
+            row.classList.add('failed');
+          }
+        }
+        uploadRowsHtml = $$('.files-upload-row.failed', box).map((r) => r.outerHTML).join('');
+        if (ok) {
+          toast(ok === 1 ? 'File uploaded' : `${ok} files uploaded`);
+          if (curPath === dir) await loadFolder(dir);
+        }
+      };
+    }
+
     renderList();
   }
 
@@ -4365,21 +5182,20 @@ async function exportChat() {
     const cd = r.headers.get('Content-Disposition') || '';
     const m = cd.match(/filename="([^"]+)"/);
     const fname = m ? m[1] : 'chat.md';
-    const u = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = u; a.download = fname;
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(u), 10000);
+    await deliverBlob(blob, fname);
   } catch (e) { handleErr(e); }
 }
 
-async function deleteChat() {
-  if (!cur) return;
-  const id = cur.chat.id;
+async function deleteChat(target) {
+  const chat = target || (cur && cur.chat);
+  if (!chat) return;
+  const id = chat.id;
   const ok = await confirmSheet({ title: 'Delete this chat?', body: 'The conversation is removed from this computer. This can’t be undone.', confirm: 'Delete', danger: true });
   if (!ok) return;
   try { await api('/chats/' + id, { method: 'DELETE' }); } catch (e) { return handleErr(e); }
-  delete state.drafts[id]; location.hash = '#/'; refreshList();
+  delete state.drafts[id];
+  if (cur && cur.chat.id === id) location.hash = '#/';
+  refreshList();
 }
 
 
@@ -4773,6 +5589,11 @@ async function route() {
   const shell = $('.shell');
   if (!state.chats.length) {
     try {
+      const cachedFolders = localStorage.getItem('ag_cached_folders');
+      if (cachedFolders) {
+        const parsedF = JSON.parse(cachedFolders);
+        if (parsedF && typeof parsedF === 'object') state.folders = parsedF;
+      }
       const cached = localStorage.getItem('ag_cached_chats');
       if (cached) {
         const parsed = JSON.parse(cached);

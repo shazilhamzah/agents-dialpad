@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { chatListSignature, splitLiveEvents } = require('../../agents_dialpad/static/render_util.js');
+const { chatListSignature, groupChatsByProject, flattenFolderTree, splitLiveEvents } = require('../../agents_dialpad/static/render_util.js');
 
 test('chatListSignature generates signature based on key chat attributes', () => {
   const chats = [
@@ -35,6 +35,80 @@ test('chatListSignature generates signature based on key chat attributes', () =>
 
   // Non-array input produces empty string
   assert.equal(chatListSignature(null), '');
+
+  // Folder changes alter signature
+  const chatsWithFolder = [
+    { id: 'chat1', title: 'First chat', updated: 1000, pinned: false, running: false, folder: 'Auth' },
+    { id: 'chat2', title: 'Second chat', updated_at: 2000, pinned: true, running: false },
+  ];
+  assert.notEqual(chatListSignature(chatsWithFolder, null), sig1);
+
+  // Empty configured folders map changes signature when folders are added/removed
+  const sigWithFolders = chatListSignature(chats, null, { dialtone: ['UI'] });
+  const sigWithoutFolders = chatListSignature(chats, null, {});
+  assert.notEqual(sigWithFolders, sigWithoutFolders);
+});
+
+test('groupChatsByProject separates pinned, sorts project folders, and preserves empty folders', () => {
+  const chats = [
+    { id: 'p1', title: 'Pinned chat', project: 'dialtone', folder: 'UI', pinned: true },
+    { id: 'c1', title: 'Root chat', project: 'dialtone', folder: '', pinned: false },
+    { id: 'c2', title: 'UI chat', project: 'dialtone', folder: 'UI', pinned: false },
+    { id: 'c3', title: 'Auth chat', project: 'dialtone', folder: 'Auth', pinned: false },
+    { id: 'c4', title: 'Other proj', project: 'workspace', pinned: false },
+  ];
+  const folders = {
+    dialtone: ['Empty Folder', 'UI', 'Auth'],
+    extra: ['OnlyFolder'],
+  };
+
+  const grouped = groupChatsByProject(chats, folders);
+  assert.deepEqual(grouped.pinned.map((c) => c.id), ['p1']);
+  assert.deepEqual(grouped.projects.map((p) => p.project), ['dialtone', 'workspace', 'extra']);
+
+  const dialtone = grouped.projects[0];
+  assert.equal(dialtone.totalCount, 3);
+  assert.deepEqual(dialtone.folders.map((f) => f.name), ['Auth', 'Empty Folder', 'UI']);
+  assert.deepEqual(dialtone.folders[0].chats.map((c) => c.id), ['c3']);
+  assert.deepEqual(dialtone.folders[1].chats, []);
+  assert.deepEqual(dialtone.folders[2].chats.map((c) => c.id), ['c2']);
+  assert.deepEqual(dialtone.rootChats.map((c) => c.id), ['c1']);
+
+  const extra = grouped.projects[2];
+  assert.equal(extra.totalCount, 0);
+  assert.deepEqual(extra.folders.map((f) => f.name), ['OnlyFolder']);
+});
+
+test('groupChatsByProject and flattenFolderTree build nested folder hierarchy', () => {
+  const chats = [
+    { id: 'c1', title: 'OAuth fix', project: 'dialtone', folder: 'Backend/Auth/OAuth', pinned: false },
+    { id: 'c2', title: 'JWT', project: 'dialtone', folder: 'Backend/Auth', pinned: false },
+    { id: 'c3', title: 'Root', project: 'dialtone', folder: '', pinned: false },
+  ];
+  const folders = {
+    dialtone: ['Backend', 'Backend/Auth', 'Backend/Auth/OAuth', 'UI'],
+  };
+
+  const grouped = groupChatsByProject(chats, folders);
+  const dialtone = grouped.projects[0];
+  assert.equal(dialtone.totalCount, 3);
+  assert.deepEqual(dialtone.folders.map((f) => f.name), ['Backend', 'UI']);
+
+  const backend = dialtone.folders[0];
+  assert.equal(backend.totalCount, 2);
+  assert.deepEqual(backend.chats, []);
+  assert.deepEqual(backend.folders.map((f) => f.name), ['Auth']);
+  assert.equal(backend.folders[0].totalCount, 2);
+  assert.deepEqual(backend.folders[0].chats.map((c) => c.id), ['c2']);
+  assert.deepEqual(backend.folders[0].folders[0].chats.map((c) => c.id), ['c1']);
+
+  const flat = flattenFolderTree(dialtone.folders);
+  assert.deepEqual(flat, [
+    { name: 'Backend', path: 'Backend', depth: 0 },
+    { name: 'Auth', path: 'Backend/Auth', depth: 1 },
+    { name: 'OAuth', path: 'Backend/Auth/OAuth', depth: 2 },
+    { name: 'UI', path: 'UI', depth: 0 },
+  ]);
 });
 
 test('splitLiveEvents marks trailing text events as pending until non-text event follows', () => {
