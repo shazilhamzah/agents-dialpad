@@ -218,6 +218,9 @@ if __name__ == "__main__":
         target = STATIC / f"icon-{size}.png"
         target.write_bytes(png(size, fit, polys))
         print("wrote", target)
+    maskable_target = STATIC / "icon-maskable-512.png"
+    maskable_target.write_bytes(png(512, 0.60, polys))  # 20% safe padding on each side
+    print("wrote", maskable_target)
     for target, sizes in ((STATIC / "favicon.ico", (16, 32, 48)), (ROOT / "scripts" / "agents-dialpad.ico", (16, 32, 48, 64, 128, 256))):
         target.write_bytes(ico(sizes))
         print("wrote", target)

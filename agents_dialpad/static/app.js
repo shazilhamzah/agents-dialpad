@@ -225,16 +225,46 @@ function updateSheetOpen() {
   }
 }
 
+let swReloadPending = false;
+let swReloadedForUpdate = false;
+function maybeReloadForSwUpdate() {
+  if (!swReloadPending || swReloadedForUpdate) return;
+  if (document.querySelector('dialog[open]') || (cur && cur.live)) return;
+  swReloadedForUpdate = true;
+  location.reload();
+}
+
+window.addEventListener('popstate', () => {
+  const dlgs = $$('dialog[open]');
+  if (dlgs.length) {
+    const top = dlgs[dlgs.length - 1];
+    top._closedByPopstate = true;
+    top.close();
+  }
+});
+
 function openSheet(html, label) {
   $$('dialog.sheet:not([open])').forEach((d) => d.remove());   // a closed sheet whose 'close' event is still pending
+  const originElement = document.activeElement;
   const dlg = document.createElement('dialog');
   dlg.className = 'sheet';
   if (label) dlg.setAttribute('aria-label', label);
   dlg.innerHTML = `<div class="grab" aria-hidden="true"></div><div class="sheet-body">${html}</div>`;
   document.body.appendChild(dlg);
+  try {
+    history.pushState({ sheet: true }, '');
+    dlg._pushedHistory = true;
+  } catch {}
   dlg.addEventListener('close', () => {
     dlg.remove();
     updateSheetOpen();
+    if (!dlg._closedByPopstate && dlg._pushedHistory && history.state && history.state.sheet) {
+      try { history.back(); } catch {}
+    }
+    if (originElement && originElement.focus) {
+      try { originElement.focus(); } catch {}
+    }
+    maybeReloadForSwUpdate();
   });
   dlg.addEventListener('click', (e) => {
     if (e.target === dlg || e.target.closest('[data-close]')) dlg.close();   // tap the scrim, or any Close/Done/Cancel button
@@ -300,13 +330,21 @@ function openViewer(label) {
   if (label) dlg.setAttribute('aria-label', label);
   dlg.innerHTML = '<div class="viewer-body"></div>';
   document.body.appendChild(dlg);
+  try {
+    history.pushState({ sheet: true }, '');
+    dlg._pushedHistory = true;
+  } catch {}
 
   dlg.addEventListener('close', () => {
     dlg.remove();
     updateSheetOpen();
+    if (!dlg._closedByPopstate && dlg._pushedHistory && history.state && history.state.sheet) {
+      try { history.back(); } catch {}
+    }
     if (originElement && originElement.focus) {
       try { originElement.focus(); } catch {}
     }
+    maybeReloadForSwUpdate();
   });
 
   // Swipe from the left edge (first 24 px) to go back / dismiss
@@ -557,12 +595,21 @@ function resetsIn(iso) {
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
   return 'Resets in ' + (d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`);
 }
-async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); return true; } catch { /* fall back */ }
-  try {
-    const t = document.createElement('textarea'); t.value = text; t.style.position = 'fixed'; t.style.opacity = '0';
-    document.body.appendChild(t); t.select(); const ok = document.execCommand('copy'); t.remove(); return ok;
-  } catch { return false; }
+async function copyText(text, btn) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch { /* fall back */ }
+  if (!ok) {
+    try {
+      const t = document.createElement('textarea'); t.value = text; t.style.position = 'fixed'; t.style.opacity = '0';
+      document.body.appendChild(t); t.select(); ok = document.execCommand('copy'); t.remove();
+    } catch { ok = false; }
+  }
+  if (ok && btn) {
+    const orig = btn.textContent;
+    btn.textContent = 'Copied';
+    setTimeout(() => { btn.textContent = orig; }, 1500);
+  }
+  return ok;
 }
 
 /* ===================== login ===================== */
@@ -605,6 +652,7 @@ function mountShell() {
         <button class="icon-btn side-hide-btn" id="btn-side-hide" type="button" aria-label="Collapse sidebar" title="Collapse sidebar (Ctrl+B)">${icon('sidebar')}</button>
       </header>
       <div class="search">${icon('search')}<label class="sr" for="q">Search chats</label><input id="q" type="search" placeholder="Search chats" autocomplete="off" enterkeyhint="search"></div>
+      <div class="offline-banner" id="offline-banner"${navigator.onLine === false ? '' : ' hidden'}>Offline — showing saved chats</div>
       <nav class="chats" id="chat-list" aria-label="Chat list"></nav>
     </aside>
     <main class="pane" id="pane"></main>
@@ -719,12 +767,37 @@ async function sendTestPush() {
   }
 }
 
+function isEnterToSend() {
+  const saved = LS.get('ag_enter_to_send');
+  if (saved === '1') return true;
+  if (saved === '0') return false;
+  return !!(window.matchMedia && window.matchMedia('(pointer: fine)').matches);
+}
+
+function updateComposerEnterHint() {
+  const enter = isEnterToSend();
+  const inp = $('#input');
+  if (inp) inp.setAttribute('enterkeyhint', enter ? 'send' : 'enter');
+  const hint = $('#composer-hint');
+  if (hint) hint.textContent = enter ? 'Enter to send, Shift+Enter for new line' : 'Ctrl+Enter to send';
+}
+
 function sideMenuItems() {
   const hasPush = LS.get('ag_push') === '1';
+  const enterOn = isEnterToSend();
   const items = [
     { icon: 'qr', label: 'Pair a device', run: openPair },
     { icon: 'phone', label: 'Devices', run: openDevices },
     { icon: 'lock', label: 'App lock', run: openAppLock },
+    {
+      icon: 'up',
+      label: `Enter sends: ${enterOn ? 'On' : 'Off'}`,
+      run: () => {
+        LS.set('ag_enter_to_send', enterOn ? '0' : '1');
+        updateComposerEnterHint();
+        toast(`Enter to send ${enterOn ? 'off' : 'on'}`);
+      },
+    },
   ];
   if (hasPush) {
     items.push({ icon: 'bell', label: 'Turn off notifications', run: disablePush });
@@ -812,111 +885,145 @@ function openCloud() {
       <p class="note">To work again, start the machine from the ${esc(provider)} portal or mobile app, wait about a minute, then reopen Dialpad.</p>`, 'Shutting down');
   };
 }
+function sheetSpinnerHtml(msg = 'Loading…') {
+  return `<p class="lede"><span class="spin" aria-hidden="true"></span> ${esc(msg)}</p>`;
+}
+
+function showSheetError(container, err, retryFn) {
+  if (err instanceof AuthError) handleErr(err);
+  container.innerHTML = `<div class="errbox">${icon('warn')}<div><span>${esc((err && err.message) || 'Could not load')}</span><div class="err-actions"><button class="btn secondary sm btn-sheet-retry" type="button">Retry</button></div></div></div>`;
+  const retryBtn = $('.btn-sheet-retry', container);
+  if (retryBtn && retryFn) retryBtn.onclick = retryFn;
+}
+
 async function openDevices() {
-  let data;
-  try {
-    data = await getJSON('/devices');
-  } catch (e) {
-    return handleErr(e);
-  }
-  const isOwner = (data.me === 'owner');
   const dlg = openSheet(`
     <h2>Devices</h2>
     <p class="lede">Each paired phone or tablet has its own token.</p>
-    <div class="devices-list" id="dev-list"></div>
-    ${isOwner ? '<button class="btn" type="button" id="btn-add-dev" style="width:100%; margin-top:12px;">Add a device</button>' : '<p class="note">Devices can only be added or revoked from the computer.</p>'}
+    <div id="dev-sheet-body">${sheetSpinnerHtml()}</div>
     <div class="actions"><button class="btn secondary" type="button" data-close>Close</button></div>
   `, 'Devices');
   $('[data-close]', dlg).onclick = () => dlg.close();
+  const bodyEl = $('#dev-sheet-body', dlg);
 
-  function renderDevList(devs) {
-    const listEl = $('#dev-list', dlg);
-    if (!devs.length) {
-      listEl.innerHTML = '<p class="note">No devices paired yet.</p>';
-      return;
+  async function loadDevices() {
+    bodyEl.innerHTML = sheetSpinnerHtml();
+    let data;
+    try {
+      data = await getJSON('/devices');
+    } catch (e) {
+      return showSheetError(bodyEl, e, loadDevices);
     }
-    listEl.innerHTML = devs.map(d => {
-      const isThis = (d.id === data.me);
-      const seen = d.last_seen ? `Last used ${timeAgo(d.last_seen)}` : 'Never used';
-      return `
-        <div class="device-row">
-          <div class="device-info">
-            <span class="device-name">${esc(d.name)}${isThis ? ' <span class="this-tag">(This device)</span>' : ''}</span>
-            <span class="device-seen">${esc(seen)}</span>
+    if (!dlg.open) return;
+    const isOwner = (data.me === 'owner');
+    bodyEl.innerHTML = `
+      <div class="devices-list" id="dev-list"></div>
+      ${isOwner ? '<button class="btn" type="button" id="btn-add-dev" style="width:100%; margin-top:12px;">Add a device</button>' : '<p class="note">Devices can only be added or revoked from the computer.</p>'}
+    `;
+
+    function renderDevList(devs) {
+      const listEl = $('#dev-list', dlg);
+      if (!devs.length) {
+        listEl.innerHTML = '<p class="note">No devices paired yet.</p>';
+        return;
+      }
+      listEl.innerHTML = devs.map(d => {
+        const isThis = (d.id === data.me);
+        const seen = d.last_seen ? `Last used ${timeAgo(d.last_seen)}` : 'Never used';
+        return `
+          <div class="device-row">
+            <div class="device-info">
+              <span class="device-name">${esc(d.name)}${isThis ? ' <span class="this-tag">(This device)</span>' : ''}</span>
+              <span class="device-seen">${esc(seen)}</span>
+            </div>
+            ${isOwner ? `<button class="btn secondary danger btn-sm" type="button" data-revoke="${esc(d.id)}" data-name="${esc(d.name)}">Revoke</button>` : ''}
           </div>
-          ${isOwner ? `<button class="btn secondary danger btn-sm" type="button" data-revoke="${esc(d.id)}" data-name="${esc(d.name)}">Revoke</button>` : ''}
-        </div>
-      `;
-    }).join('');
+        `;
+      }).join('');
+
+      if (isOwner) {
+        $$('[data-revoke]', listEl).forEach(btn => {
+          btn.onclick = async () => {
+            const name = btn.dataset.name;
+            const id = btn.dataset.revoke;
+            const ok = await confirmSheet({
+              title: 'Revoke device?',
+              body: `Revoke ${name}? It will be signed out immediately.`,
+              confirm: 'Revoke',
+              danger: true,
+            });
+            if (!ok) return;
+            try {
+              await api(`/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+              toast('Device revoked');
+              data.devices = data.devices.filter(x => x.id !== id);
+              renderDevList(data.devices);
+            } catch (err) {
+              handleErr(err);
+            }
+          };
+        });
+      }
+    }
+
+    renderDevList(data.devices);
 
     if (isOwner) {
-      $$('[data-revoke]', listEl).forEach(btn => {
-        btn.onclick = async () => {
-          const name = btn.dataset.name;
-          const id = btn.dataset.revoke;
-          const ok = await confirmSheet({
-            title: 'Revoke device?',
-            body: `Revoke ${name}? It will be signed out immediately.`,
-            confirm: 'Revoke',
-            danger: true,
-          });
-          if (!ok) return;
+      $('#btn-add-dev', dlg).onclick = () => {
+        dlg.close();
+        const nameDlg = openSheet(`<form id="f-dev"><h2>Add a device</h2>
+          <label for="d-name">Device name</label>
+          <input id="d-name" type="text" maxlength="40" placeholder="My phone" required>
+          <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button><button class="btn" type="submit" id="d-go">Create code</button></div></form>`, 'Add a device');
+        $('#f-dev', nameDlg).onsubmit = async (e) => {
+          e.preventDefault();
+          const name = $('#d-name', nameDlg).value.trim();
+          if (!name) return;
+          const go = $('#d-go', nameDlg); go.setAttribute('aria-busy', 'true');
           try {
-            await api(`/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
-            toast('Device revoked');
-            data.devices = data.devices.filter(x => x.id !== id);
-            renderDevList(data.devices);
+            const res = await getJSON('/devices', { method: 'POST', body: JSON.stringify({ name }) });
+            nameDlg.close();
+            openSheet(`
+              <h2>Pair device</h2>
+              <p class="lede">Scan with your phone's camera to connect <b>${esc(res.device.name)}</b>. Anyone who scans this code can use your agents, so don't share it.</p>
+              <div class="qr"><img src="${esc(res.qr)}" alt="QR code to pair" width="240" height="240"></div>
+              <p class="note"><a href="${esc(res.url)}" target="_blank" rel="noopener">Open link directly</a></p>
+              <div class="actions"><button class="btn" type="button" data-close>Done</button></div>
+            `, 'Pair device');
           } catch (err) {
+            go.removeAttribute('aria-busy');
             handleErr(err);
           }
         };
-      });
+      };
     }
   }
-
-  renderDevList(data.devices);
-
-  if (isOwner) {
-    $('#btn-add-dev', dlg).onclick = () => {
-      dlg.close();
-      const nameDlg = openSheet(`<form id="f-dev"><h2>Add a device</h2>
-        <label for="d-name">Device name</label>
-        <input id="d-name" type="text" maxlength="40" placeholder="My phone" required>
-        <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button><button class="btn" type="submit" id="d-go">Create code</button></div></form>`, 'Add a device');
-      $('#f-dev', nameDlg).onsubmit = async (e) => {
-        e.preventDefault();
-        const name = $('#d-name', nameDlg).value.trim();
-        if (!name) return;
-        const go = $('#d-go', nameDlg); go.setAttribute('aria-busy', 'true');
-        try {
-          const res = await getJSON('/devices', { method: 'POST', body: JSON.stringify({ name }) });
-          nameDlg.close();
-          openSheet(`
-            <h2>Pair device</h2>
-            <p class="lede">Scan with your phone's camera to connect <b>${esc(res.device.name)}</b>. Anyone who scans this code can use your agents, so don't share it.</p>
-            <div class="qr"><img src="${esc(res.qr)}" alt="QR code to pair" width="240" height="240"></div>
-            <p class="note"><a href="${esc(res.url)}" target="_blank" rel="noopener">Open link directly</a></p>
-            <div class="actions"><button class="btn" type="button" data-close>Done</button></div>
-          `, 'Pair device');
-        } catch (err) {
-          go.removeAttribute('aria-busy');
-          handleErr(err);
-        }
-      };
-    };
-  }
+  loadDevices();
 }
 
 async function openPair() {
-  let data;
-  try { data = await getJSON('/pair'); } catch (e) { return handleErr(e); }
   const dlg = openSheet(`<h2>Pair a device</h2>
-    <p class="lede">Scan with your phone's camera. Anyone who scans this code can use your agents, so don't share it.</p>
-    <div class="qr"><img src="${esc(data.qr)}" alt="QR code that opens Dialpad on another device" width="240" height="240"></div>
-    ${!data.remote ? '<p class="note">Phone access isn\'t published yet, so this code only works on this computer. Run <code>tailscale serve --bg --https=8443 8787</code> on the computer (see docs/remote-access.md).</p>' : ''}
-    <div class="actions"><button class="btn secondary" type="button" id="pair-copy">Copy link</button><button class="btn" type="button" data-close>Done</button></div>`, 'Pair a device');
+    <div id="pair-body">${sheetSpinnerHtml()}</div>
+    <div class="actions"><button class="btn secondary" type="button" id="pair-copy" hidden>Copy link</button><button class="btn" type="button" data-close>Done</button></div>`, 'Pair a device');
   $('[data-close]', dlg).onclick = () => dlg.close();
-  $('#pair-copy', dlg).onclick = async () => { if (await copyText(data.url)) toast('Link copied'); };
+  const bodyEl = $('#pair-body', dlg);
+  const copyBtn = $('#pair-copy', dlg);
+
+  async function loadPair() {
+    bodyEl.innerHTML = sheetSpinnerHtml();
+    copyBtn.hidden = true;
+    let data;
+    try { data = await getJSON('/pair'); } catch (e) { return showSheetError(bodyEl, e, loadPair); }
+    if (!dlg.open) return;
+    bodyEl.innerHTML = `
+      <p class="lede">Scan with your phone's camera. Anyone who scans this code can use your agents, so don't share it.</p>
+      <div class="qr"><img src="${esc(data.qr)}" alt="QR code that opens Dialpad on another device" width="240" height="240"></div>
+      ${!data.remote ? '<p class="note">Phone access isn\'t published yet, so this code only works on this computer. Run <code>tailscale serve --bg --https=8443 8787</code> on the computer (see docs/remote-access.md).</p>' : ''}
+    `;
+    copyBtn.hidden = false;
+    copyBtn.onclick = async () => { if (await copyText(data.url, copyBtn)) toast('Link copied'); };
+  }
+  loadPair();
 }
 
 /* ===================== app lock ===================== */
@@ -938,13 +1045,11 @@ function base64urlToBuffer(base64url) {
 
 function ensureLockOverlay() {
   if ($('#lock-overlay')) return;
-  const overlay = document.createElement('div');
+  const overlay = document.createElement('dialog');
   overlay.id = 'lock-overlay';
   overlay.className = 'lock-overlay';
-  overlay.setAttribute('role', 'dialog');
-  overlay.setAttribute('aria-modal', 'true');
   overlay.setAttribute('aria-label', 'App locked');
-  overlay.setAttribute('hidden', '');
+  overlay.addEventListener('cancel', (e) => e.preventDefault());
   overlay.innerHTML = `
     <div class="lock-card">
       <div class="lock-badge">
@@ -963,7 +1068,7 @@ function ensureLockOverlay() {
     try { localStorage.removeItem('ag_lock_enabled'); } catch {}
     forgetToken();
     document.body.classList.remove('is-locked');
-    overlay.setAttribute('hidden', '');
+    if (overlay.open) overlay.close();
     if (unlockResolve) {
       unlockResolve(null);
       activeUnlockPromise = null;
@@ -1011,7 +1116,9 @@ function promptUnlock() {
   ensureLockOverlay();
   const overlay = $('#lock-overlay');
   document.body.classList.add('is-locked');
-  overlay.removeAttribute('hidden');
+  if (!overlay.open) {
+    try { overlay.showModal(); } catch {}
+  }
   const btn = $('#btn-unlock');
   const msg = $('#lock-msg');
 
@@ -1020,7 +1127,7 @@ function promptUnlock() {
       try { localStorage.removeItem('ag_lock_enabled'); } catch {}
       state.lockEnabled = false;
       document.body.classList.remove('is-locked');
-      overlay.setAttribute('hidden', '');
+      if (overlay.open) overlay.close();
       if (unlockResolve) {
         unlockResolve(null);
         activeUnlockPromise = null;
@@ -1084,7 +1191,7 @@ function promptUnlock() {
         if (verData.unlock) {
           sessionStorage.setItem('ag_unlock', verData.unlock);
           document.body.classList.remove('is-locked');
-          overlay.setAttribute('hidden', '');
+          if (overlay.open) overlay.close();
           resolve(verData.unlock);
           activeUnlockPromise = null;
           unlockResolve = null;
@@ -1093,7 +1200,7 @@ function promptUnlock() {
         if (e instanceof AuthError) {
           forgetToken();
           document.body.classList.remove('is-locked');
-          overlay.setAttribute('hidden', '');
+          if (overlay.open) overlay.close();
           showLogin('That token was rejected. Paste the current one.');
           resolve(null);
           activeUnlockPromise = null;
@@ -1116,6 +1223,10 @@ function promptUnlock() {
 }
 
 async function openAppLock() {
+  const dlg = openSheet(`<h2>App lock</h2><div id="applock-body">${sheetSpinnerHtml()}</div><div class="actions"><button class="btn secondary" type="button" data-close>Close</button></div>`, 'App lock');
+  $('[data-close]', dlg).onclick = () => dlg.close();
+  const bodyEl = $('#applock-body', dlg);
+
   let status;
   try {
     status = await getJSON('/lock/status');
@@ -1127,20 +1238,20 @@ async function openAppLock() {
       try { localStorage.removeItem('ag_lock_enabled'); } catch {}
     }
   } catch (e) {
-    return handleErr(e);
+    if (dlg.open) showSheetError(bodyEl, e, () => { dlg.close(); openAppLock(); });
+    return;
   }
+  if (!dlg.open) return;
 
   if (!status.available) {
-    const dlg = openSheet(`
-      <h2>App lock</h2>
+    bodyEl.innerHTML = `
       <p class="lede">App lock needs the lock extra.</p>
       <p>Install it on your computer:</p>
       <pre style="background:var(--surface-2);padding:10px;border-radius:8px;font-size:0.875rem;overflow-x:auto"><code>uv tool install --upgrade 'agents-dialpad[lock]'</code></pre>
-      <div class="actions"><button class="btn" type="button" data-close>Done</button></div>
-    `, 'App lock');
-    $('[data-close]', dlg).onclick = () => dlg.close();
+    `;
     return;
   }
+  dlg.close();
 
   if (status.secure_context_hint || !window.isSecureContext) {
     const dlg = openSheet(`
@@ -1489,6 +1600,10 @@ function renderList() {
   if (state.query) return;
   const hasFolders = state.folders && Object.values(state.folders).some((fs) => Array.isArray(fs) && fs.length);
   if (!state.chats.length && !hasFolders) {
+    if (!state.listLoaded) {
+      list.innerHTML = '<div class="skeleton-row"></div>'.repeat(4);
+      return;
+    }
     list.innerHTML = `<div class="empty">
       ${icon('chat')}
       <p><b>No chats yet</b></p>
@@ -1596,6 +1711,7 @@ async function refreshList() {
   if (!$('.shell') || state.query) return;
   try {
     const d = await getJSON('/chats');
+    state.listLoaded = true;
     const folders = d.folders || {};
     const runningId = cur && cur.live ? cur.chat.id : null;
     const { chatListSignature } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
@@ -1620,8 +1736,12 @@ async function refreshList() {
       } catch {}
       renderList();
       if (!cur) showEmptyPane();
+    } else if (!state.chats.length) {
+      renderList();
     }
   } catch (e) {
+    state.listLoaded = true;
+    if (!state.chats.length) renderList();
     if (e instanceof AuthError) { forgetToken(); showLogin('That token was rejected. Paste the current one.'); }
   }
 }
@@ -1646,110 +1766,131 @@ const modelOptions = (p, selected) => (p ? p.models : []).map((m) =>
 /* ===================== sheets: new chat, model, limits ===================== */
 async function openNewChat(opts = {}) {
   let info = state.info;
-  if (info) loadInfo().catch(() => {});  // keep the list fresh without making the button wait on the network
-  else { try { info = await loadInfo(); } catch (e) { return handleErr(e); } }
-  if (info.folders) state.folders = info.folders;
-  const initProj = opts.project || (cur && cur.chat && cur.chat.project) || info.projects[0] || '';
-  const initFolder = opts.folder || '';
-  const isUsable = (p) => p.available && (!p.status || p.status.state === 'ready' || p.status.state === 'unknown');
-  const usable = info.providers.filter(isUsable);
-  const first = usable[0] || info.providers[0];
-  const isClaude = (first && first.name === 'claude');
-  const firstModes = (first && first.modes) ? first.modes : info.modes;
-  const provOptions = info.providers.map((p) => {
-    let disabled = false;
-    let suffix = '';
-    const st = p.status ? p.status.state : (p.available ? 'ready' : 'not_installed');
-    if (st === 'not_signed_in') {
-      disabled = true;
-      suffix = ' (sign in on the computer)';
-    } else if (st === 'not_installed' || !p.available) {
-      disabled = true;
-      suffix = ' (not installed)';
-    }
-    const isSelected = first && p.name === first.name;
-    return `<option value="${esc(p.name)}"${disabled ? ' disabled' : ''}${isSelected ? ' selected' : ''}>${esc(p.label)}${suffix}</option>`;
-  }).join('');
-  const signedOut = info.providers.find((p) => p.status && p.status.state === 'not_signed_in');
-  const provNote = signedOut ? `<p class="note" id="n-prov-note">${esc(signedOut.note || `${signedOut.label} isn't signed in on the computer.`)}</p>` : '';
-  const dlg = openSheet(`<form id="f-new"><h2>New chat</h2>
-    <label for="n-prov">Agent</label>
-    <select id="n-prov">${provOptions}</select>
-    ${provNote}
-    <label for="n-model" id="lbl-model">Model</label>
-    <select id="n-model">${modelOptions(first, '')}</select>
-    <label for="n-proj">Project folder</label>
-    <select id="n-proj">${info.projects.map((p) => `<option${initProj === p ? ' selected' : ''}>${esc(p)}</option>`).join('')}</select>
-    <div id="n-folder-wrap">
-      <label for="n-folder">Subfolder</label>
-      <select id="n-folder"></select>
-    </div>
-    <label for="n-mode">Permissions</label>
-    <select id="n-mode">${firstModes.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</select>
-    <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button><button class="btn" type="submit" id="n-go">Start</button></div>
-    <button class="btn secondary" type="button" id="btn-continue-desk" style="width: 100%; margin-top: 12px;" ${isClaude ? '' : 'hidden'}>Continue a desktop session</button>
-  </form>`, 'New chat');
-  const syncNewChatFolders = (proj, selectedFolder = '') => {
-    const folders = (state.folders && state.folders[proj]) || [];
-    const wrap = $('#n-folder-wrap', dlg);
-    const sel = $('#n-folder', dlg);
-    const allPaths = selectedFolder && !folders.includes(selectedFolder) ? [...folders, selectedFolder] : folders;
-    const { groupChatsByProject, flattenFolderTree } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
-    let flat = allPaths.map((f) => ({ name: f, path: f, depth: 0 }));
-    if (groupChatsByProject && flattenFolderTree && allPaths.length) {
-      const grouped = groupChatsByProject([], { [proj]: allPaths });
-      const pg = grouped.projects.find((p) => p.project === proj);
-      if (pg) flat = flattenFolderTree(pg.folders);
-    }
-    wrap.hidden = !flat.length;
-    sel.innerHTML = `<option value="">None (project root)</option>` + flat.map((f) => {
-      const pad = '\u00A0\u00A0'.repeat(f.depth);
-      return `<option value="${esc(f.path)}"${f.path === selectedFolder ? ' selected' : ''}>${pad}${esc(f.name)}</option>`;
-    }).join('');
-  };
-  syncNewChatFolders(initProj, initFolder);
-  $('#n-proj', dlg).onchange = () => syncNewChatFolders($('#n-proj', dlg).value, '');
-  $('[data-close]', dlg).onclick = () => dlg.close();
-  $('#n-prov', dlg).onchange = () => {
-    const val = $('#n-prov', dlg).value;
-    const prov = info.providers.find((p) => p.name === val);
-    $('#n-model', dlg).innerHTML = modelOptions(prov, '');
-    const pModes = (prov && prov.modes) ? prov.modes : info.modes;
-    $('#n-mode', dlg).innerHTML = pModes.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
-    $('#btn-continue-desk', dlg).hidden = val !== 'claude';
-  };
-  $('#btn-continue-desk', dlg).onclick = () => {
-    const proj = $('#n-proj', dlg).value;
-    const mode = $('#n-mode', dlg).value;
-    dlg.close();
-    openContinueDesk(info, proj, mode);
-  };
-  $('#f-new', dlg).onsubmit = async (e) => {
-    e.preventDefault();
-    const go = $('#n-go', dlg); go.setAttribute('aria-busy', 'true');
-    const prov = $('#n-prov', dlg).value;
-    const project = $('#n-proj', dlg).value;
-    const mode = $('#n-mode', dlg).value;
-    const folder = $('#n-folder', dlg).value || '';
-    try {
-      const chat = await postJSON('/chats', {
-        provider: prov,
-        model: $('#n-model', dlg).value,
-        project,
-        mode,
-        folder,
-      });
-      if (folder) {
-        state.collapsedProjects.delete(project);
-        saveCollapsedSet('ag_collapsed_projects', state.collapsedProjects);
-        state.collapsedFolders.delete(folderKey(project, folder));
-        saveCollapsedSet('ag_collapsed_folders', state.collapsedFolders);
+  let dlg;
+  const renderForm = () => {
+    if (info.folders) state.folders = info.folders;
+    const initProj = opts.project || (cur && cur.chat && cur.chat.project) || info.projects[0] || '';
+    const initFolder = opts.folder || '';
+    const isUsable = (p) => p.available && (!p.status || p.status.state === 'ready' || p.status.state === 'unknown');
+    const usable = info.providers.filter(isUsable);
+    const first = usable[0] || info.providers[0];
+    const isClaude = (first && first.name === 'claude');
+    const firstModes = (first && first.modes) ? first.modes : info.modes;
+    const provOptions = info.providers.map((p) => {
+      let disabled = false;
+      let suffix = '';
+      const st = p.status ? p.status.state : (p.available ? 'ready' : 'not_installed');
+      if (st === 'not_signed_in') {
+        disabled = true;
+        suffix = ' (sign in on the computer)';
+      } else if (st === 'not_installed' || !p.available) {
+        disabled = true;
+        suffix = ' (not installed)';
       }
+      const isSelected = first && p.name === first.name;
+      return `<option value="${esc(p.name)}"${disabled ? ' disabled' : ''}${isSelected ? ' selected' : ''}>${esc(p.label)}${suffix}</option>`;
+    }).join('');
+    const signedOut = info.providers.find((p) => p.status && p.status.state === 'not_signed_in');
+    const provNote = signedOut ? `<p class="note" id="n-prov-note">${esc(signedOut.note || `${signedOut.label} isn't signed in on the computer.`)}</p>` : '';
+    const formHtml = `<form id="f-new"><h2>New chat</h2>
+      <label for="n-prov">Agent</label>
+      <select id="n-prov">${provOptions}</select>
+      ${provNote}
+      <label for="n-model" id="lbl-model">Model</label>
+      <select id="n-model">${modelOptions(first, '')}</select>
+      <label for="n-proj">Project folder</label>
+      <select id="n-proj">${info.projects.map((p) => `<option${initProj === p ? ' selected' : ''}>${esc(p)}</option>`).join('')}</select>
+      <div id="n-folder-wrap">
+        <label for="n-folder">Subfolder</label>
+        <select id="n-folder"></select>
+      </div>
+      <label for="n-mode">Permissions</label>
+      <select id="n-mode">${firstModes.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</select>
+      <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button><button class="btn" type="submit" id="n-go">Start</button></div>
+      <button class="btn secondary" type="button" id="btn-continue-desk" style="width: 100%; margin-top: 12px;" ${isClaude ? '' : 'hidden'}>Continue a desktop session</button>
+    </form>`;
+    if (!dlg) dlg = openSheet(formHtml, 'New chat');
+    else $('.sheet-body', dlg).innerHTML = formHtml;
+    const syncNewChatFolders = (proj, selectedFolder = '') => {
+      const folders = (state.folders && state.folders[proj]) || [];
+      const wrap = $('#n-folder-wrap', dlg);
+      const sel = $('#n-folder', dlg);
+      const allPaths = selectedFolder && !folders.includes(selectedFolder) ? [...folders, selectedFolder] : folders;
+      const { groupChatsByProject, flattenFolderTree } = window.RenderUtil || (typeof RenderUtil !== 'undefined' ? RenderUtil : {});
+      let flat = allPaths.map((f) => ({ name: f, path: f, depth: 0 }));
+      if (groupChatsByProject && flattenFolderTree && allPaths.length) {
+        const grouped = groupChatsByProject([], { [proj]: allPaths });
+        const pg = grouped.projects.find((p) => p.project === proj);
+        if (pg) flat = flattenFolderTree(pg.folders);
+      }
+      wrap.hidden = !flat.length;
+      sel.innerHTML = `<option value="">None (project root)</option>` + flat.map((f) => {
+        const pad = '\u00A0\u00A0'.repeat(f.depth);
+        return `<option value="${esc(f.path)}"${f.path === selectedFolder ? ' selected' : ''}>${pad}${esc(f.name)}</option>`;
+      }).join('');
+    };
+    syncNewChatFolders(initProj, initFolder);
+    $('#n-proj', dlg).onchange = () => syncNewChatFolders($('#n-proj', dlg).value, '');
+    $('[data-close]', dlg).onclick = () => dlg.close();
+    $('#n-prov', dlg).onchange = () => {
+      const val = $('#n-prov', dlg).value;
+      const prov = info.providers.find((p) => p.name === val);
+      $('#n-model', dlg).innerHTML = modelOptions(prov, '');
+      const pModes = (prov && prov.modes) ? prov.modes : info.modes;
+      $('#n-mode', dlg).innerHTML = pModes.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+      $('#btn-continue-desk', dlg).hidden = val !== 'claude';
+    };
+    $('#btn-continue-desk', dlg).onclick = () => {
+      const proj = $('#n-proj', dlg).value;
+      const mode = $('#n-mode', dlg).value;
       dlg.close();
-      location.hash = '#/c/' + chat.id;
-      refreshList();
-    } catch (err) { go.removeAttribute('aria-busy'); handleErr(err); }
+      openContinueDesk(info, proj, mode);
+    };
+    $('#f-new', dlg).onsubmit = async (e) => {
+      e.preventDefault();
+      const go = $('#n-go', dlg); go.setAttribute('aria-busy', 'true');
+      const prov = $('#n-prov', dlg).value;
+      const project = $('#n-proj', dlg).value;
+      const mode = $('#n-mode', dlg).value;
+      const folder = $('#n-folder', dlg).value || '';
+      try {
+        const chat = await postJSON('/chats', {
+          provider: prov,
+          model: $('#n-model', dlg).value,
+          project,
+          mode,
+          folder,
+        });
+        if (folder) {
+          state.collapsedProjects.delete(project);
+          saveCollapsedSet('ag_collapsed_projects', state.collapsedProjects);
+          state.collapsedFolders.delete(folderKey(project, folder));
+          saveCollapsedSet('ag_collapsed_folders', state.collapsedFolders);
+        }
+        dlg.close();
+        location.hash = '#/c/' + chat.id;
+        refreshList();
+      } catch (err) { go.removeAttribute('aria-busy'); handleErr(err); }
+    };
   };
+  if (info) {
+    loadInfo().catch(() => {});
+    renderForm();
+    return;
+  }
+  dlg = openSheet(`<h2>New chat</h2><div id="new-chat-body">${sheetSpinnerHtml()}</div><div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button></div>`, 'New chat');
+  $('[data-close]', dlg).onclick = () => dlg.close();
+  const loadAndRender = async () => {
+    const bodyEl = $('#new-chat-body', dlg);
+    if (bodyEl) bodyEl.innerHTML = sheetSpinnerHtml();
+    try {
+      info = await loadInfo();
+      if (dlg.open) renderForm();
+    } catch (e) {
+      if (dlg.open && bodyEl) showSheetError(bodyEl, e, loadAndRender);
+    }
+  };
+  loadAndRender();
 }
 
 async function openContinueDesk(info, initialProj, initialMode) {
@@ -1769,13 +1910,14 @@ async function openContinueDesk(info, initialProj, initialMode) {
   const listEl = $('#cd-list', dlg);
 
   async function loadSessions() {
-    listEl.innerHTML = '<p class="lede">Loading…</p>';
+    listEl.innerHTML = sheetSpinnerHtml();
     let sessions;
     try {
       sessions = await getJSON(`/projects/${encodeURIComponent(projSel.value)}/desk-sessions`);
     } catch (e) {
-      return handleErr(e);
+      return showSheetError(listEl, e, loadSessions);
     }
+    if (!dlg.open) return;
     if (!sessions.length) {
       listEl.innerHTML = '<p class="lede">No desktop sessions found for this folder.</p>';
       return;
@@ -1849,31 +1991,33 @@ function limitsHTML(data) {
 async function openLimits(force) {
   let dlg = $('#ldlg');
   if (!dlg) {
-    dlg = openSheet(`<h2>Usage limits</h2><div id="lbody"><p class="note">Loading…</p></div>
+    dlg = openSheet(`<h2>Usage limits</h2><div id="lbody">${sheetSpinnerHtml()}</div>
       <div class="actions"><button class="btn secondary" type="button" id="lrefresh">Refresh</button><button class="btn" type="button" data-close>Done</button></div>`, 'Usage limits');
     dlg.id = 'ldlg';
     $('[data-close]', dlg).onclick = () => dlg.close();
     $('#lrefresh', dlg).onclick = () => openLimits(true);
-  } else $('#lbody', dlg).innerHTML = '<p class="note">Loading…</p>';
+  } else $('#lbody', dlg).innerHTML = sheetSpinnerHtml();
   try {
     const limitsData = await getJSON('/limits' + (force === true ? '?refresh=true' : ''));
+    if (!dlg.open) return;
     $('#lbody', dlg).innerHTML = limitsHTML(limitsData);
   }
-  catch (e) { dlg.close(); handleErr(e); }
+  catch (e) { if (dlg.open) showSheetError($('#lbody', dlg), e, () => openLimits(force)); }
 }
 
 async function openSchedules() {
   let dlg = $('#sdlg');
   if (!dlg) {
-    dlg = openSheet(`<h2>Schedules</h2><div id="sbody"><p class="note">Loading…</p></div>
+    dlg = openSheet(`<h2>Schedules</h2><div id="sbody">${sheetSpinnerHtml()}</div>
       <p class="note" style="margin-top:16px">Edit schedules in config.json on the computer.</p>
       <div class="actions"><button class="btn" type="button" data-close>Done</button></div>`, 'Schedules');
     dlg.id = 'sdlg';
     $('[data-close]', dlg).onclick = () => dlg.close();
-  } else $('#sbody', dlg).innerHTML = '<p class="note">Loading…</p>';
+  } else $('#sbody', dlg).innerHTML = sheetSpinnerHtml();
 
   try {
     const list = await getJSON('/schedules');
+    if (!dlg.open) return;
     if (!list.length) {
       $('#sbody', dlg).innerHTML = '<p class="note">No schedules configured.</p>';
       return;
@@ -1918,8 +2062,7 @@ async function openSchedules() {
       }
     });
   } catch (e) {
-    dlg.close();
-    handleErr(e);
+    if (dlg.open) showSheetError($('#sbody', dlg), e, openSchedules);
   }
 }
 
@@ -1993,6 +2136,8 @@ function createChatView(chat, els) {
     onRunningChange: null,
     _renderQueued: false,
     _idleChunkId: null,
+    _pendingMdTimer: null,
+    _recoverDelay: 3000,
     renderedEvents: 0,
     lastMdTime: 0,
 
@@ -2111,11 +2256,26 @@ function createChatView(chat, els) {
         }
         if (split.pending.kind === 'text') {
           const now = performance.now();
-          if (now - this.lastMdTime >= 100) {
+          const elapsed = now - this.lastMdTime;
+          const pendingText = split.pending.text;
+          if (elapsed >= 120) {
+            clearTimeout(this._pendingMdTimer);
+            this._pendingMdTimer = null;
             this.lastMdTime = now;
-            pendingEl.innerHTML = Markdown.render(split.pending.text);
-          } else {
-            pendingEl.textContent = split.pending.text;
+            pendingEl.innerHTML = Markdown.render(pendingText);
+          } else if (!this._pendingMdTimer) {
+            this._pendingMdTimer = setTimeout(() => {
+              this._pendingMdTimer = null;
+              if (!this.live) return;
+              this.lastMdTime = performance.now();
+              const curPending = this.els.thread && this.els.thread.querySelector('.live-pending');
+              if (curPending) {
+                const sp = splitLiveEvents(this.live.events, this.renderedEvents);
+                if (sp.pending && sp.pending.kind === 'text') {
+                  curPending.innerHTML = Markdown.render(sp.pending.text);
+                }
+              }
+            }, 120 - elapsed);
           }
         } else if (split.pending.kind === 'tool') {
           pendingEl.innerHTML = assistantHTML([split.pending.useEvent], true, true);
@@ -2166,6 +2326,38 @@ function createChatView(chat, els) {
       if (this.onRunningChange) this.onRunningChange(on);
     },
 
+    finishLiveInPlace() {
+      clearTimeout(this._pendingMdTimer);
+      this._pendingMdTimer = null;
+      this.live = null;
+      this.setRunning(false);
+      if (this === cur) updateHeader();
+      const slot = this.els.thread && this.els.thread.querySelector('.live-slot');
+      const msgs = (this.chat && this.chat.messages) || [];
+      const last = msgs[msgs.length - 1];
+      if (slot && last && last.role === 'assistant') {
+        const prevTop = this.els.msgs ? this.els.msgs.scrollTop : 0;
+        const temp = document.createElement('div');
+        temp.innerHTML = msgHTML(last) + '<div class="live-slot"></div>';
+        while (temp.firstChild) {
+          slot.parentNode.insertBefore(temp.firstChild, slot);
+        }
+        slot.remove();
+        if (this.els.msgs && !this.stick) {
+          this.els.msgs.scrollTop = prevTop;
+        }
+      } else {
+        this.renderThread();
+      }
+      this.scrollToEnd(false);
+      maybeReloadForSwUpdate();
+    },
+
+    setReconnecting(on) {
+      const chip = $('#reconnect-chip');
+      if (chip) chip.hidden = !on;
+    },
+
     async attach() {
       if (this.ctrl) this.ctrl.abort();
       const gen = ++this.gen, ctrl = new AbortController();
@@ -2173,6 +2365,8 @@ function createChatView(chat, els) {
       this.live = { events: [] };
       this.renderedEvents = 0;
       this.lastMdTime = 0;
+      this._recoverDelay = 3000;
+      this.setReconnecting(false);
       this.setRunning(true);
       this.renderLive();
       this.scrollToEnd(true);
@@ -2189,7 +2383,12 @@ function createChatView(chat, els) {
             const line = buf.slice(0, nl).trim();
             buf = buf.slice(nl + 1);
             if (!line) continue;
-            const ev = JSON.parse(line);
+            let ev;
+            try { ev = JSON.parse(line); }
+            catch (parseErr) {
+              console.warn('Bad NDJSON line', parseErr);
+              continue;
+            }
             if (ev.type === 'ping') continue;
             this.live.events.push(ev);
             this.scheduleRender();
@@ -2205,11 +2404,7 @@ function createChatView(chat, els) {
       try {
         this.chat = await getJSON('/chats/' + this.chat.id);
       } catch {}
-      this.live = null;
-      this.setRunning(false);
-      if (this === cur) updateHeader();
-      this.renderThread();
-      this.scrollToEnd(false);
+      this.finishLiveInPlace();
       if (this.els.sr) this.els.sr.textContent = 'Reply finished';
       refreshList();
     },
@@ -2217,19 +2412,24 @@ function createChatView(chat, els) {
     async recover() {
       try {
         const fresh = await getJSON('/chats/' + this.chat.id);
+        this._recoverDelay = 3000;
+        this.setReconnecting(false);
         this.chat = fresh;
         if (fresh.running) {
           this.attach();
         } else {
-          this.live = null;
-          this.setRunning(false);
-          if (this === cur) updateHeader();
-          this.renderThread();
-          this.scrollToEnd(false);
+          this.finishLiveInPlace();
         }
       } catch (e) {
-        if (e instanceof AuthError) handleErr(e);
-        else setTimeout(() => this.recover(), 3000);
+        if (e instanceof AuthError) {
+          this.setReconnecting(false);
+          handleErr(e);
+        } else {
+          this.setReconnecting(true);
+          const delay = this._recoverDelay || 3000;
+          this._recoverDelay = Math.min(30000, delay * 2);
+          setTimeout(() => this.recover(), delay);
+        }
       }
     },
 
@@ -2267,11 +2467,14 @@ function createChatView(chat, els) {
   return view;
 }
 
+let openChatGen = 0;
+
 async function openChat(id, approvalReq) {
   if (cur && cur.chat.id === id && $('#thread')) {
     if (approvalReq) scrollToApproval(approvalReq);
     return;
   }
+  const gen = ++openChatGen;
   teardownChat();
   state.loadingChatId = id;
   showLoadingPane();
@@ -2279,15 +2482,18 @@ async function openChat(id, approvalReq) {
   let chat;
   try { chat = await getJSON('/chats/' + id); }
   catch (e) {
+    if (gen !== openChatGen) return;
     state.loadingChatId = null;
     location.hash = '#/';
     return handleErr(e);
   }
+  if (gen !== openChatGen) return;
   state.loadingChatId = null;
   if (location.hash.split('?')[0] !== '#/c/' + id) return;                        // the user moved on while we loaded
   if (state.quick[chat.project] === undefined) {
     try { state.quick[chat.project] = await getJSON('/projects/' + encodeURIComponent(chat.project) + '/commands'); }
     catch { state.quick[chat.project] = []; }
+    if (gen !== openChatGen) return;
   }
   try {
     buildPane(chat);
@@ -2330,7 +2536,8 @@ function scrollToApproval(reqId) {
 function buildPane(chat) {
   const disabledAgents = (state.info && state.info.disabled_agents) || [];
   const isDisabled = disabledAgents.includes(chat.provider);
-  const enterToSend = state.enterToSend || LS.get('ag_enter_to_send') === '1';
+  const enterToSend = isEnterToSend();
+  const hintText = enterToSend ? 'Enter to send, Shift+Enter for new line' : 'Ctrl+Enter to send';
   const composerHtml = isDisabled
     ? `<div class="composer-in"><p class="disabled-msg">${esc(providerLabel(chat.provider))} is turned off in config.json</p></div>`
     : `<div class="composer-in">
@@ -2343,13 +2550,14 @@ function buildPane(chat) {
           <textarea id="input" rows="1" placeholder="Message" enterkeyhint="${enterToSend ? 'send' : 'enter'}"></textarea></div>
         <button class="send" id="send" type="submit" aria-label="Send">${icon('up')}</button>
       </div>
+      <div class="composer-hint" id="composer-hint">${hintText}</div>
     </div>`;
 
   $('#pane').innerHTML = `
     <header class="bar">
       <button class="icon-btn side-expand" id="btn-side-expand" type="button" aria-label="Expand sidebar" title="Expand sidebar (Ctrl+B)">${icon('sidebar')}</button>
       <a class="icon-btn back" href="#/" aria-label="Back to chats">${icon('back')}</a>
-      <div class="titles"><h2 id="title"></h2><span class="sub" id="sub"></span></div>
+      <div class="titles"><h2 id="title"></h2><span class="sub" id="sub"></span><span class="reconnect-chip" id="reconnect-chip" hidden>Reconnecting…</span></div>
       <button class="icon-btn" id="btn-more" type="button" aria-label="More actions" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
     </header>
     <div class="msgs-wrap">
@@ -2512,7 +2720,7 @@ function updateHeader(chat) {
   if (ml) ml.textContent = modelLabel(c.provider, c.model || '');
 }
 
-function autosize() { const t = $('#input'); if (!t) return; t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, window.innerHeight * 0.38) + 'px'; }
+function autosize() { const t = $('#input'); if (!t) return; const maxH = Math.floor((window.visualViewport?.height || window.innerHeight) * 0.38); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, maxH) + 'px'; }
 
 function openContinueDeskCmd() {
   if (!cur || !cur.chat) return;
@@ -2833,9 +3041,9 @@ async function openChanges() {
     try {
       data = await getJSON(`/projects/${encodeURIComponent(project)}/changes`);
     } catch (e) {
-      dlg.close();
-      return handleErr(e);
+      return showSheetError(body, e, loadChanges);
     }
+    if (!dlg.open) return;
     if (!data.is_repo) {
       body.innerHTML = `
         <h2>Changes</h2>
@@ -5336,8 +5544,7 @@ async function openFileMetadata(project, path, preloadedMeta) {
     $('#btn-file-dl', body).onclick = (e) => saveFile(project, path, meta.name, e.currentTarget);
     $('#btn-file-close', body).onclick = () => dlg.close();
   } catch (e) {
-    dlg.close();
-    handleErr(e);
+    if (dlg.open) showSheetError($('#sbody', dlg), e, openSchedules);
   }
 }
 
@@ -6041,8 +6248,16 @@ async function sendMessage(view) {
   delete state.drafts[view.chat.id];
   autosize();
 
-  view.chat.messages.push({ role: 'user', text, attachments: labels });
-  view.renderThread();
+  const userMsg = { role: 'user', text, attachments: labels };
+  view.chat.messages.push(userMsg);
+  const slot = view.els.thread && view.els.thread.querySelector('.live-slot');
+  if (slot) {
+    const temp = document.createElement('div');
+    temp.innerHTML = msgHTML(userMsg);
+    while (temp.firstChild) slot.parentNode.insertBefore(temp.firstChild, slot);
+  } else {
+    view.renderThread();
+  }
   view.scrollToEnd(true);
 
   try {
@@ -6162,6 +6377,7 @@ if (window.visualViewport) {
       if (vhVal !== lastH) {
         lastH = vhVal;
         document.documentElement.style.setProperty('--vh', vhVal);
+        autosize();
       }
       if (khVal !== lastKh) {
         lastKh = khVal;
@@ -6219,7 +6435,8 @@ async function route() {
       } else {
         try { localStorage.removeItem('ag_lock_enabled'); } catch {}
         document.body.classList.remove('is-locked');
-        $('#lock-overlay')?.setAttribute('hidden', '');
+        const ov = $('#lock-overlay');
+        if (ov && ov.open) ov.close();
         if (unlockResolve) {
           unlockResolve(null);
           activeUnlockPromise = null;
@@ -6281,15 +6498,28 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+window.addEventListener('online', () => {
+  const b = $('#offline-banner');
+  if (b) b.hidden = true;
+  refreshList();
+  if (cur && (cur.live || (cur.chat && cur.chat.running))) cur.recover();
+});
+window.addEventListener('offline', () => {
+  const b = $('#offline-banner');
+  if (b) b.hidden = false;
+});
+
 if ('serviceWorker' in navigator) {
   // When an updated service worker takes over, reload once so the new UI files are used
   // right away instead of on the next launch. Skipped on the very first install.
   const hadController = !!navigator.serviceWorker.controller;
-  let reloadedForUpdate = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!hadController || reloadedForUpdate) return;
-    if (document.querySelector('dialog[open]') || (cur && cur.live)) return;   // never yank an open viewer or a live reply
-    reloadedForUpdate = true;
+    if (!hadController || swReloadedForUpdate) return;
+    if (document.querySelector('dialog[open]') || (cur && cur.live)) {
+      swReloadPending = true;
+      return;
+    }
+    swReloadedForUpdate = true;
     location.reload();
   });
   navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
