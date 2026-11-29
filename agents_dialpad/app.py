@@ -25,7 +25,7 @@ from starlette.responses import FileResponse, PlainTextResponse
 
 from pathlib import Path
 import sys
-from . import applock, cloud, config, desk, devices, export, files, gitview, pairing, push, quick, schedules, uploads
+from . import applock, cloud, config, desk, devices, export, files, gitview, pairing, push, quick, schedules, subagents, terminals, uploads
 
 # Browsers refuse ES modules (PDF.js is .mjs) unless they are served as JavaScript.
 # Windows can map .mjs to text/plain, so set it explicitly.
@@ -83,6 +83,16 @@ class MakeDir(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
 
+class OpenProject(BaseModel):
+    path: str = Field(min_length=1, max_length=2000)
+    name: str = Field(default="", max_length=60)
+
+
+class FsMakeDir(BaseModel):
+    parent: str = Field(min_length=1, max_length=2000)
+    name: str = Field(min_length=1, max_length=200)
+
+
 class NewMessage(BaseModel):
     text: str = Field(default="", max_length=100_000)
     attachments: list[str] = Field(default_factory=list, max_length=10)
@@ -109,6 +119,44 @@ class ImportChat(BaseModel):
     project: str
     session_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
     mode: str = "readonly"
+
+
+class NewTerminal(BaseModel):
+    shell: str = Field(min_length=1, max_length=40)
+    project: str = Field(min_length=1, max_length=80)
+    title: str = Field(default="", max_length=80)
+    cols: int = Field(default=80, ge=10, le=500)
+    rows: int = Field(default=24, ge=4, le=200)
+
+
+class TerminalResize(BaseModel):
+    cols: int = Field(ge=10, le=500)
+    rows: int = Field(ge=4, le=200)
+
+
+class TerminalPatch(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+
+
+class TerminalInput(BaseModel):
+    data: str = Field(max_length=65_536)
+
+
+class NewFavoriteCommand(BaseModel):
+    label: str = Field(min_length=1, max_length=60)
+    command: str = Field(min_length=1, max_length=2000)
+    shell: str = Field(default="", max_length=40)
+    project: str = Field(default="", max_length=80)
+    pinned: bool = True
+    id: str = Field(default="", max_length=40)
+
+
+class PatchFavoriteCommand(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=60)
+    command: str | None = Field(default=None, min_length=1, max_length=2000)
+    shell: str | None = Field(default=None, max_length=40)
+    project: str | None = Field(default=None, max_length=80)
+    pinned: bool | None = None
 
 
 def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: KeepAwake | None = None) -> FastAPI:
@@ -227,6 +275,25 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         get_limits=get_all_limits,
         notify=notify_limit,
     )
+    term_mgr = terminals.TerminalManager(
+        cfg["projects"],
+        custom_shells=cfg.get("terminal_shells"),
+        max_sessions=int(cfg.get("terminal_max_sessions", 8)),
+    )
+    fav_store = terminals.FavoriteCommandsStore(config.DATA / "terminal_favorites.json")
+    idempotency = terminals.IdempotencyCache()
+
+    def idem_scope(action: str, body: BaseModel, *parts: str) -> str:
+        # A key replays only the same request: a retry with a different body runs as a new request.
+        digest = hashlib.sha256(body.model_dump_json().encode("utf-8")).hexdigest()[:16]
+        return ":".join([action, *parts, digest])
+
+    def chat_exists(chat_id: str) -> bool:
+        try:
+            store.get(chat_id)
+            return True
+        except KeyError:
+            return False
     sched_state = schedules.State(config.DATA / "schedules-state.json")
 
     loop_holder: list[asyncio.AbstractEventLoop | None] = [None]
@@ -305,6 +372,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         try:
             yield
         finally:
+            term_mgr.kill_all()
             task.cancel()
             try:
                 await task
@@ -367,6 +435,32 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         if project not in cfg["projects"]:
             raise HTTPException(not_found_code, "Unknown project")
 
+    def require_open_folder() -> None:
+        if not cfg.get("allow_open_folder", True):
+            raise HTTPException(403, "Opening arbitrary folders is disabled in config.json")
+
+    def require_terminals() -> None:
+        if not cfg.get("terminals", True):
+            raise HTTPException(403, "Terminals are disabled in config.json")
+
+    def term_or_404(session_id: str) -> terminals.TerminalSession:
+        sess = term_mgr.get(session_id)
+        if not sess:
+            raise HTTPException(404, "No such terminal")
+        return sess
+
+    def project_paths_map() -> dict[str, str]:
+        out: dict[str, str] = {}
+        for k, v in cfg["projects"].items():
+            try:
+                out[k] = str(Path(v).resolve())
+            except OSError:
+                out[k] = str(v)
+        return out
+
+    def sorted_project_names() -> list[str]:
+        return sorted(list(cfg["projects"]), key=lambda x: (x != "workspace", x.lower()))
+
     @api.get("/info")
     async def info(who: str = Depends(identity)):
         if cfg.get("scan_documents") or cfg.get("scan_dirs"):
@@ -410,7 +504,9 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
                 for p in PLANNED
                 if p["name"] not in disabled
             ],
-            "projects": sorted(list(cfg["projects"]), key=lambda x: (x != "workspace", x.lower())),
+            "projects": sorted_project_names(),
+            "project_paths": project_paths_map(),
+            "allow_open_folder": bool(cfg.get("allow_open_folder", True)),
             "folders": folder_store.list(),
             "modes": modes(),
             "usage": runs.usage,
@@ -423,6 +519,8 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             "file_viewer": bool(cfg.get("file_viewer", True)),
             "file_upload": bool(cfg.get("file_viewer", True) and cfg.get("file_upload", True)),
             "file_upload_max_mb": config._int_cfg(cfg.get("file_upload_max_mb"), 200, 1, 2048),
+            "terminals": bool(cfg.get("terminals", True)),
+            "terminal_shells": term_mgr.available_shells() if cfg.get("terminals", True) else [],
         }
 
     @api.get("/pair")
@@ -529,6 +627,93 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             c["running"] = runs.active(c["id"]) is not None
         return {"chats": chats, "folders": folder_store.list(), "usage": runs.usage}
 
+    @api.get("/fs/roots")
+    async def fs_roots_endpoint():
+        require_open_folder()
+        return await asyncio.to_thread(files.fs_roots, cfg.get("scan_dirs"))
+
+    @api.get("/fs/list")
+    async def fs_list_endpoint(path: str = Query(default="", max_length=2000), show_hidden: int = Query(default=0)):
+        require_open_folder()
+        try:
+            return await asyncio.to_thread(
+                files.browse_dirs,
+                path,
+                data_dir=config.DATA,
+                projects=cfg["projects"],
+                show_hidden=bool(show_hidden),
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except PermissionError as e:
+            raise HTTPException(403, str(e)) from None
+
+    @api.post("/fs/mkdir")
+    async def fs_mkdir_endpoint(body: FsMakeDir):
+        require_open_folder()
+        try:
+            return await asyncio.to_thread(
+                files.create_fs_dir,
+                body.parent,
+                body.name,
+                data_dir=config.DATA,
+                projects=cfg["projects"],
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except PermissionError as e:
+            raise HTTPException(403, str(e)) from None
+        except FileExistsError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @api.post("/projects/open")
+    def open_project_endpoint(body: OpenProject):
+        require_open_folder()
+        raw_path = body.path.strip()
+        if not raw_path or "\0" in raw_path:
+            raise HTTPException(400, "Invalid folder path")
+        try:
+            resolved = Path(raw_path).expanduser().resolve()
+        except OSError:
+            raise HTTPException(400, "Invalid folder path") from None
+        if not resolved.exists():
+            raise HTTPException(404, "Folder not found")
+        if not resolved.is_dir():
+            raise HTTPException(400, "That path is not a folder")
+        allowed_existing = set(files._proj_map_by_norm(cfg["projects"]))
+        if files.is_forbidden_project_dir(resolved, config.DATA, allow_existing_paths=allowed_existing):
+            raise HTTPException(403, "That folder cannot be opened as a project")
+        try:
+            proj_name, proj_path, created = config.open_project(cfg, resolved, name=body.name)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        except FileExistsError as e:
+            raise HTTPException(409, str(e)) from None
+        return {
+            "project": proj_name,
+            "path": proj_path,
+            "created": created,
+            "projects": sorted_project_names(),
+            "project_paths": project_paths_map(),
+        }
+
+    @api.delete("/projects/{project}")
+    def close_project_endpoint(project: str):
+        require_open_folder()
+        check_project_or_refresh(project, 404)
+        if runs.active_in_project(project):
+            raise HTTPException(409, "An agent is working in this project; wait for it to finish")
+        config.remove_project(cfg, project)
+        return {
+            "ok": True,
+            "projects": sorted_project_names(),
+            "project_paths": project_paths_map(),
+        }
+
     @api.get("/projects/{project}/desk-sessions")
     def get_desk_sessions(project: str):
         check_project_or_refresh(project, 404)
@@ -558,7 +743,19 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         return chat
 
     @api.post("/chats")
-    async def create_chat(body: NewChat):
+    async def create_chat(
+        body: NewChat,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        # A retried "New chat" (lost response, double tap) returns the chat made the first time.
+        return await idempotency.run(
+            idem_scope("create_chat", body),
+            idempotency_key,
+            lambda: _create_chat(body),
+            is_valid=lambda d: chat_exists(d["id"]),
+        )
+
+    async def _create_chat(body: NewChat):
         if body.provider in set(cfg.get("disabled_agents", [])):
             raise HTTPException(400, "This agent is turned off in config.json")
         prov = PROVIDERS.get(body.provider)
@@ -588,13 +785,21 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         return {"folders": folder_store.list_project(project)}
 
     @api.post("/projects/{project}/folders")
-    def create_project_folder(project: str, body: FolderCreate):
+    async def create_project_folder(
+        project: str,
+        body: FolderCreate,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
         check_project_or_refresh(project, 404)
-        try:
-            name, folders = folder_store.create(project, body.name, parent=body.parent)
-        except ValueError as e:
-            raise HTTPException(400, str(e)) from None
-        return {"name": name, "folders": folders}
+
+        async def _create() -> dict:
+            try:
+                name, folders = folder_store.create(project, body.name, parent=body.parent)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from None
+            return {"name": name, "folders": folders}
+
+        return await idempotency.run(idem_scope("create_folder", body, project), idempotency_key, _create)
 
     @api.patch("/projects/{project}/folders")
     def rename_project_folder(project: str, body: FolderRename):
@@ -645,6 +850,197 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
                 return await quick.run(cmd["run"], cwd, cmd["timeout"])
             except FileNotFoundError as e:
                 raise HTTPException(400, f"'{e}' was not found on this computer's PATH")
+
+    @api.get("/terminals")
+    def list_terminals_endpoint():
+        require_terminals()
+        return {
+            "shells": term_mgr.available_shells(),
+            "sessions": term_mgr.list_sessions(),
+            "max_sessions": term_mgr.max_sessions,
+            "pty": terminals.pty_available(),
+        }
+
+    @api.post("/terminals")
+    async def create_terminal_endpoint(
+        body: NewTerminal,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        require_terminals()
+        check_project_or_refresh(body.project, 400)
+
+        async def _create() -> dict:
+            sess = await term_mgr.create(body.shell, body.project, title=body.title, cols=body.cols, rows=body.rows)
+            return sess.summary()
+
+        try:
+            return await idempotency.run(
+                "create_terminal",
+                idempotency_key,
+                _create,
+                is_valid=lambda d: term_mgr.get(d["id"]) is not None,
+            )
+        except KeyError as e:
+            raise HTTPException(400, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e)) from None
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
+
+    @api.get("/terminals/favorites")
+    def list_terminal_favorites_endpoint():
+        require_terminals()
+        return {"favorites": fav_store.list()}
+
+    @api.post("/terminals/favorites")
+    async def create_terminal_favorite_endpoint(
+        body: NewFavoriteCommand,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        require_terminals()
+
+        async def _add() -> dict:
+            return fav_store.add(
+                label=body.label,
+                command=body.command,
+                shell=body.shell,
+                project=body.project,
+                pinned=body.pinned,
+                fav_id=body.id,
+            )
+
+        try:
+            return await idempotency.run("create_favorite", idempotency_key, _add)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
+    @api.patch("/terminals/favorites/{fav_id}")
+    def patch_terminal_favorite_endpoint(fav_id: str, body: PatchFavoriteCommand):
+        require_terminals()
+        try:
+            updated = fav_store.update(
+                fav_id,
+                label=body.label,
+                command=body.command,
+                shell=body.shell,
+                project=body.project,
+                pinned=body.pinned,
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        if updated is None:
+            raise HTTPException(404, "No such favorite command")
+        return updated
+
+    @api.delete("/terminals/favorites/{fav_id}")
+    def delete_terminal_favorite_endpoint(fav_id: str):
+        require_terminals()
+        if not fav_store.delete(fav_id):
+            raise HTTPException(404, "No such favorite command")
+        return {"ok": True}
+
+    @api.get("/terminals/{session_id}")
+    def get_terminal_endpoint(session_id: str):
+        require_terminals()
+        return term_or_404(session_id).summary()
+
+    @api.patch("/terminals/{session_id}")
+    def patch_terminal_endpoint(session_id: str, body: TerminalPatch):
+        require_terminals()
+        sess = term_or_404(session_id)
+        try:
+            sess.rename(body.title)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        return sess.summary()
+
+    @api.post("/terminals/{session_id}/input")
+    async def terminal_input_endpoint(session_id: str, body: TerminalInput):
+        require_terminals()
+        sess = term_or_404(session_id)
+        try:
+            await sess.write(body.data)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+        return {"ok": True}
+
+    @api.post("/terminals/{session_id}/resize")
+    def terminal_resize_endpoint(session_id: str, body: TerminalResize):
+        require_terminals()
+        sess = term_or_404(session_id)
+        sess.resize(body.cols, body.rows)
+        return {"ok": True, "cols": sess.cols, "rows": sess.rows}
+
+    @api.post("/terminals/{session_id}/interrupt")
+    async def terminal_interrupt_endpoint(session_id: str):
+        require_terminals()
+        sess = term_or_404(session_id)
+        try:
+            await sess.interrupt()
+        except RuntimeError as e:
+            raise HTTPException(409, str(e)) from None
+        return {"ok": True}
+
+    @api.post("/terminals/{session_id}/restart")
+    async def terminal_restart_endpoint(session_id: str):
+        require_terminals()
+        sess = term_or_404(session_id)
+        await sess.restart()
+        return sess.summary()
+
+    @api.post("/terminals/{session_id}/clear")
+    async def terminal_clear_endpoint(session_id: str):
+        require_terminals()
+        sess = term_or_404(session_id)
+        await sess.clear()
+        return {"ok": True}
+
+    @api.delete("/terminals/{session_id}")
+    async def delete_terminal_endpoint(session_id: str):
+        require_terminals()
+        if not await term_mgr.delete(session_id):
+            raise HTTPException(404, "No such terminal")
+        return {"ok": True}
+
+    @api.get("/terminals/{session_id}/stream")
+    async def stream_terminal_endpoint(session_id: str, start: int = 0):
+        require_terminals()
+        sess = term_or_404(session_id)
+
+        async def gen():
+            cursor = max(0, start)
+            while True:
+                async with sess.cond:
+                    batch = [ev for ev in sess.events if ev["seq"] >= cursor]
+                    if not batch and not sess._deleted:
+                        try:
+                            await asyncio.wait_for(sess.cond.wait(), 15)
+                        except asyncio.TimeoutError:
+                            pass
+                        batch = [ev for ev in sess.events if ev["seq"] >= cursor]
+                    deleted = sess._deleted
+                if batch:
+                    cursor = batch[-1]["seq"] + 1
+                    yield "".join(json.dumps(e) + "\n" for e in batch)
+                elif deleted:
+                    break
+                else:
+                    yield '{"type":"ping"}\n'
+
+        return StreamingResponse(gen(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+    @api.get("/subagents")
+    def list_subagents_endpoint():
+        return {"chats": subagents.summarize_all(store, runs)}
+
+    @api.get("/chats/{chat_id}/subagents")
+    def get_chat_subagents_endpoint(chat_id: str):
+        chat = chat_or_404(chat_id)
+        return subagents.summarize_chat(chat, active_run=runs.active(chat_id))
 
     @api.get("/projects/{project}/changes")
     async def get_project_changes(project: str):
@@ -1011,14 +1407,27 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         return {"devices": devs.list(), "me": who}
 
     @api.post("/devices")
-    def add_device(body: NewDevice, _who: str = Depends(owner_only)):
-        try:
-            rec, raw_token = devs.add(body.name)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        base = pairing.tailscale_url(cfg["port"])
-        link = pairing.pair_link(base or f"http://127.0.0.1:{cfg['port']}/", raw_token)
-        return {"device": rec, "url": link, "qr": pairing.qr_svg_data_uri(link)}
+    async def add_device(
+        body: NewDevice,
+        _who: str = Depends(owner_only),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        # Without a key, a retried request would mint a second token that nobody ever sees.
+        async def _add() -> dict:
+            try:
+                rec, raw_token = devs.add(body.name)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from None
+            base = pairing.tailscale_url(cfg["port"])
+            link = pairing.pair_link(base or f"http://127.0.0.1:{cfg['port']}/", raw_token)
+            return {"device": rec, "url": link, "qr": pairing.qr_svg_data_uri(link)}
+
+        return await idempotency.run(
+            idem_scope("add_device", body),
+            idempotency_key,
+            _add,
+            is_valid=lambda d: any(x.get("id") == d["device"].get("id") for x in devs.list()),
+        )
 
     @api.delete("/devices/{device_id}")
     def delete_device(device_id: str, _who: str = Depends(owner_only)):
@@ -1341,6 +1750,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         if run and chat["messages"] and chat["messages"][-1].get("run_id") == run.id:
             chat["messages"].pop()  # already saved but still streaming: the client replays it live
         chat["running"] = run is not None
+        chat["waiting"] = bool(run and run.inject is not None)  # idle, kept alive by its background tasks
         if chat.get("project") in cfg["projects"]:
             chat["project_path"] = str(Path(cfg["projects"][chat["project"]]).resolve())
         return chat
@@ -1389,12 +1799,22 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
         return {"ok": True}
 
     @api.post("/chats/{chat_id}/messages", status_code=202)
-    async def send_message(chat_id: str, body: NewMessage):  # async: must run on the event loop
+    async def send_message(
+        chat_id: str,
+        body: NewMessage,
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):  # async: must run on the event loop
+        # Resending after a lost response replays the first run instead of sending the message twice.
+        return await idempotency.run(
+            idem_scope("send_message", body, chat_id),
+            idempotency_key,
+            lambda: _send_message(chat_id, body),
+        )
+
+    async def _send_message(chat_id: str, body: NewMessage):
         chat = chat_or_404(chat_id)
         if chat.get("provider") in set(cfg.get("disabled_agents", [])):
             raise HTTPException(400, "This agent is turned off in config.json")
-        if runs.active(chat_id):
-            raise HTTPException(409, "This chat is already running")
         text = body.text
         if not text.strip():
             if body.attachments:
@@ -1405,6 +1825,18 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             paths = uploads.resolve(chat_id, body.attachments)
         except ValueError as e:
             raise HTTPException(400, str(e))
+        active = runs.active(chat_id)
+        if active:
+            # The agent finished its turn but is still waiting on background tasks it started: hand it the
+            # message instead of refusing it, so those tasks keep running.
+            run = await runs.follow_up(chat, text, attachments=paths)
+            if run is None:
+                if active.inject is not None:
+                    raise HTTPException(409, "The agent is waiting on a background task and cannot take this "
+                                             "message (attachments, or the agent, mode or model changed). "
+                                             "Wait for the task, or press Stop.")
+                raise HTTPException(409, "This chat is already running")
+            return {"run_id": run.id, "follow_up": True}
         run = runs.start(chat, text, attachments=paths)
         return {"run_id": run.id}
 
@@ -1420,6 +1852,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
             if not run.done:
                 run.stopped = True
                 run.kill()
+        term_mgr.kill_all()
         try:
             await asyncio.to_thread(cloud.deallocate, c)
         except cloud.CloudError as e:
@@ -1553,6 +1986,7 @@ def create_app(cfg: dict | None = None, token: str | None = None, keep_awake: Ke
     static_app = GZipMiddleware(StaticWithCacheControl(directory=config.STATIC, html=True), minimum_size=1024)
     app.mount("/", static_app, name="static")
     app.state.runs = runs
+    app.state.terminals = term_mgr
     app.state.cfg = cfg
     app.state.sched_state = sched_state
     app.state.lock_store = lock_store

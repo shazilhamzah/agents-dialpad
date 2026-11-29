@@ -96,6 +96,180 @@ def scan_documents_projects(extra_dirs: list[str] | None = None) -> dict[str, st
     return out
 
 
+def _norm_path_key(path: Path | str) -> str:
+    return os.path.normcase(str(Path(path).expanduser().resolve()))
+
+
+def _clean_project_label(raw: str) -> str:
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
+    cleaned = cleaned.replace("/", "-").replace("\\", "-")
+    return " ".join(cleaned.split())[:60].strip()
+
+
+def validate_project_name(name: str) -> str:
+    """Validate and normalize an explicit project name."""
+    if not isinstance(name, str):
+        raise ValueError("Invalid project name")
+    if "\0" in name or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise ValueError("Project name contains invalid characters")
+    if "/" in name or "\\" in name:
+        raise ValueError("Project name cannot contain slashes")
+    clean = " ".join(name.split())
+    if not clean or clean in (".", ".."):
+        raise ValueError("Project name cannot be empty")
+    if len(clean) > 60:
+        raise ValueError("Project name is too long (max 60 characters)")
+    return clean
+
+
+def derive_project_name(folder: Path, existing_projects: dict[str, str]) -> str:
+    """Pick a clean, unique display name for a folder."""
+    existing_lower = {k.lower() for k in existing_projects}
+    base = _clean_project_label(folder.name)
+    if not base or base in (".", ".."):
+        drive = _clean_project_label(folder.drive.rstrip(":")) if folder.drive else ""
+        base = drive or "root"
+    if base.lower() not in existing_lower:
+        return base
+    parent = folder.parent
+    if parent != folder and parent.name:
+        parent_label = _clean_project_label(parent.name)
+        if parent_label:
+            cand = f"{parent_label} - {base}"[:60].strip()
+            if cand.lower() not in existing_lower:
+                return cand
+            for n in range(2, 1000):
+                numbered = f"{cand[:54].rstrip()} ({n})"
+                if numbered.lower() not in existing_lower:
+                    return numbered
+    for n in range(2, 1000):
+        numbered = f"{base[:54].rstrip()} ({n})"
+        if numbered.lower() not in existing_lower:
+            return numbered
+    raise ValueError("Too many projects with that name")
+
+
+def open_project(cfg: dict, folder: Path, name: str = "") -> tuple[str, str, bool]:
+    """Register or reuse a folder in cfg['projects'] and persist it in config.json.
+
+    Mutates cfg['projects'] in place so RunManager keeps seeing updates.
+    Returns (project_name, resolved_path, created).
+    """
+    resolved = folder.resolve()
+    norm = _norm_path_key(resolved)
+    projects = cfg.setdefault("projects", {})
+
+    existing_key = None
+    for k, v in projects.items():
+        try:
+            if _norm_path_key(v) == norm:
+                existing_key = k
+                break
+        except OSError:
+            continue
+
+    explicit = name.strip()
+    if existing_key is not None and (not explicit or explicit.lower() == existing_key.lower()):
+        raw = read_raw()
+        raw_projects = raw.setdefault("projects", {})
+        persisted = False
+        for rk, rv in raw_projects.items():
+            raw_val = rv.get("path") if isinstance(rv, dict) else rv
+            if not isinstance(raw_val, str):
+                continue
+            p_raw = Path(raw_val)
+            try:
+                if _norm_path_key(p_raw if p_raw.is_absolute() else DATA / p_raw) == norm:
+                    persisted = True
+                    break
+            except OSError:
+                continue
+        raw_ignore = raw.get("scan_ignore")
+        ignore_changed = False
+        if isinstance(raw_ignore, list):
+            kept_ignore = []
+            for item in raw_ignore:
+                try:
+                    if isinstance(item, str) and _norm_path_key(item) == norm:
+                        ignore_changed = True
+                        continue
+                except OSError:
+                    pass
+                kept_ignore.append(item)
+            if ignore_changed:
+                raw["scan_ignore"] = kept_ignore
+        if not persisted:
+            raw_projects[existing_key] = str(resolved)
+        if not persisted or ignore_changed:
+            save_raw(raw)
+        if isinstance(cfg.get("scan_ignore"), list):
+            cfg["scan_ignore"] = [
+                item for item in cfg["scan_ignore"]
+                if not (isinstance(item, str) and _safe_norm_equal(item, norm))
+            ]
+        return existing_key, str(resolved), False
+
+    if explicit:
+        proj_name = validate_project_name(explicit)
+        if any(k.lower() == proj_name.lower() for k in projects):
+            raise FileExistsError(f"A project named '{proj_name}' already exists")
+    else:
+        proj_name = derive_project_name(resolved, projects)
+
+    raw = read_raw()
+    raw.setdefault("projects", {})[proj_name] = str(resolved)
+    if isinstance(raw.get("scan_ignore"), list):
+        raw["scan_ignore"] = [
+            item for item in raw["scan_ignore"]
+            if not (isinstance(item, str) and _safe_norm_equal(item, norm))
+        ]
+    save_raw(raw)
+
+    projects[proj_name] = str(resolved)
+    if isinstance(cfg.get("scan_ignore"), list):
+        cfg["scan_ignore"] = [
+            item for item in cfg["scan_ignore"]
+            if not (isinstance(item, str) and _safe_norm_equal(item, norm))
+        ]
+    return proj_name, str(resolved), True
+
+
+def _safe_norm_equal(path_str: str, target_norm: str) -> bool:
+    try:
+        return _norm_path_key(path_str) == target_norm
+    except OSError:
+        return False
+
+
+def remove_project(cfg: dict, name: str) -> bool:
+    """Remove a project from cfg['projects'] and config.json (suppressing auto-scan resurrection)."""
+    projects = cfg.get("projects") or {}
+    if name not in projects:
+        return False
+    removed_path = projects.pop(name)
+    norm = _norm_path_key(removed_path)
+    resolved_str = str(Path(removed_path).expanduser().resolve())
+
+    raw = read_raw()
+    raw_projects = raw.get("projects")
+    if isinstance(raw_projects, dict):
+        raw_projects.pop(name, None)
+
+    if cfg.get("scan_documents") or cfg.get("scan_dirs"):
+        raw_ignore = raw.setdefault("scan_ignore", [])
+        if not isinstance(raw_ignore, list):
+            raw_ignore = []
+            raw["scan_ignore"] = raw_ignore
+        if not any(isinstance(x, str) and _safe_norm_equal(x, norm) for x in raw_ignore):
+            raw_ignore.append(resolved_str)
+        cfg_ignore = cfg.setdefault("scan_ignore", [])
+        if isinstance(cfg_ignore, list) and not any(isinstance(x, str) and _safe_norm_equal(x, norm) for x in cfg_ignore):
+            cfg_ignore.append(resolved_str)
+
+    save_raw(raw)
+    return True
+
+
 def refresh_projects(cfg: dict) -> dict[str, str]:
     """Refresh cfg["projects"] with scanned folders if scan_documents or scan_dirs is enabled."""
     scan_docs = cfg.get("scan_documents", False)
@@ -114,10 +288,31 @@ def refresh_projects(cfg: dict) -> dict[str, str]:
     scanned = scan_documents_projects(extra_dirs=[str(d) for d in target_dirs])
     projects = cfg.setdefault("projects", {})
     existing_lower = {k.lower(): k for k in projects}
-    existing_paths = {Path(v).resolve(): k for k, v in projects.items()}
+    existing_paths: set[str] = set()
+    for v in projects.values():
+        try:
+            existing_paths.add(_norm_path_key(v))
+        except OSError:
+            continue
+    ignored_paths: set[str] = set()
+    for p in cfg.get("scan_ignore") or []:
+        if isinstance(p, str) and p.strip():
+            try:
+                ignored_paths.add(_norm_path_key(p))
+            except OSError:
+                continue
+
     for name, path in scanned.items():
-        if name not in projects and name.lower() not in existing_lower and Path(path).resolve() not in existing_paths:
+        try:
+            norm_path = _norm_path_key(path)
+        except OSError:
+            continue
+        if norm_path in ignored_paths:
+            continue
+        if name not in projects and name.lower() not in existing_lower and norm_path not in existing_paths:
             projects[name] = path
+            existing_lower[name.lower()] = name
+            existing_paths.add(norm_path)
     return projects
 
 
@@ -165,8 +360,10 @@ def load() -> tuple[dict, str]:
     cfg["projects"] = norm_projects
     cfg["_project_instructions"] = proj_instructions
     cfg["_invalid_projects"] = invalid_projects
+    cfg.setdefault("allow_open_folder", True)
     cfg.setdefault("scan_documents", False)
     cfg.setdefault("scan_dirs", [])
+    cfg.setdefault("scan_ignore", [])
     if cfg.get("scan_documents") or cfg.get("scan_dirs"):
         refresh_projects(cfg)
     # Optional text file added to every conversation (none by default). Example: "instructions/caveman.md".
@@ -215,6 +412,10 @@ def load() -> tuple[dict, str]:
     cfg.setdefault("file_upload", True)
     cfg["file_upload_max_mb"] = _int_cfg(cfg.get("file_upload_max_mb"), 200, 1, 2048)
     cfg.setdefault("cloud_controls", True)
+    cfg.setdefault("terminals", True)
+    cfg["terminal_max_sessions"] = _int_cfg(cfg.get("terminal_max_sessions"), 8, 1, 32)
+    from . import terminals
+    cfg["terminal_shells"], cfg["_terminal_problems"] = terminals.normalize_custom_shells(cfg.get("terminal_shells"))
 
     token = os.environ.get("AG_TOKEN") or cfg.get("token")
     if token:

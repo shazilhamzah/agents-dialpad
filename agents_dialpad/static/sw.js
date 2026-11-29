@@ -1,20 +1,37 @@
 // Minimal service worker: makes the app installable and lets the shell open offline.
 // API calls are never cached.
-const CACHE = 'agents-dialpad-shell-v40';
+const CACHE = 'agents-dialpad-shell-v49';
 const PDFJS_CACHE = 'pdfjs-4.10.38-r4';
-const SHELL = ['/', '/style.css', '/markdown.js', '/files_util.js', '/render_util.js', '/gestures.js', '/pdf_util.js', '/app.js', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/logo-mark.svg', '/logo-lockup.svg', '/favicon.ico', '/launch-1290x2796-dark.png', '/launch-1290x2796-light.png', '/launch-2796x1290-dark.png', '/launch-2796x1290-light.png', '/launch-1179x2556-dark.png', '/launch-1179x2556-light.png', '/launch-2556x1179-dark.png', '/launch-2556x1179-light.png'];
+const XTERM_CACHE = 'xterm-6.0.0-r1';
+const SHELL = ['/', '/style.css', '/markdown.js', '/files_util.js', '/render_util.js', '/gestures.js', '/pdf_util.js', '/terminal_util.js', '/subagents_util.js', '/app.js', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/logo-mark.svg', '/logo-lockup.svg', '/favicon.ico', '/launch-1290x2796-dark.png', '/launch-1290x2796-light.png', '/launch-2796x1290-dark.png', '/launch-2796x1290-light.png', '/launch-1179x2556-dark.png', '/launch-1179x2556-light.png', '/launch-2556x1179-dark.png', '/launch-2556x1179-light.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
-  const allowed = [CACHE, PDFJS_CACHE];
+  const allowed = [CACHE, PDFJS_CACHE, XTERM_CACHE];
   e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => !allowed.includes(k)).map((k) => caches.delete(k))))
     .then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin || url.pathname.startsWith('/api/') || url.pathname.startsWith('/push-action')) return;
+
+  // Runtime cache for /vendor/xterm/* (the terminal): cache on first use, cache-first afterwards
+  if (url.pathname.startsWith('/vendor/xterm/')) {
+    e.respondWith(
+      caches.open(XTERM_CACHE).then(async (cache) => {
+        const cached = await cache.match(e.request);
+        if (cached) return cached;
+        const resp = await fetch(e.request);
+        if (resp && resp.status === 200 && /javascript|css/.test(resp.headers.get('content-type') || '')) {
+          cache.put(e.request, resp.clone());
+        }
+        return resp;
+      })
+    );
+    return;
+  }
 
   // Runtime cache for /vendor/pdfjs/*: cache on first use, cache-first afterwards
   if (url.pathname.startsWith('/vendor/pdfjs/')) {

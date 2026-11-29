@@ -1,6 +1,7 @@
 """A stand-in for the `claude` CLI that speaks its stream-json output. Used by the integration tests.
 
-Behaviour is driven by words in the prompt: SLOW (emit for ~30s), TOOL (one tool call), DENY (report a blocked command).
+Behaviour is driven by words in the prompt: SLOW (emit for ~30s), TOOL (one tool call), DENY (report a blocked command),
+BGJOB (leave a background process holding stdout open, like a dev server the agent started).
 Every invocation is appended to $FAKE_LOG as JSON so tests can assert on the exact flags the gateway passed.
 """
 import json
@@ -84,6 +85,74 @@ if is_stream and "NEEDS_APPROVAL" in prompt:
         out(delta(reply))
         out({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": reply}]}})
         out({"type": "result", "is_error": False, "result": reply, "total_cost_usd": 0.01, "duration_ms": 5, "permission_denials": [{"tool_name": "Bash", "tool_use_id": tool_use_id}], "session_id": session})
+    sys.exit(0)
+
+def leave_background_job():
+    import subprocess
+    # Inherits our stdout, so the gateway's pipe stays open after this process exits.
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdout=sys.stdout, stderr=sys.stderr,
+                     close_fds=False)
+
+
+if "BGJOB" in prompt:
+    leave_background_job()
+
+if "EMPTYFIRST" in prompt:
+    # What a resumed session can do first: an empty turn with no tokens, then the real turn.
+    out({"type": "result", "is_error": False, "result": "", "total_cost_usd": 0.5, "duration_ms": 141,
+         "permission_denials": [], "session_id": session, "usage": {"input_tokens": 0, "output_tokens": 0}})
+    out({"type": "system", "subtype": "init", "session_id": session, "model": flag("--model") or "default"})
+    time.sleep(float(os.environ.get("FAKE_QUIET_SECONDS", "0")))  # a long foreground tool call prints nothing
+
+if "BGTASK" in prompt:
+    # Like `claude -p` with a background task: end the turn, stay alive until the task finishes, answer
+    # follow-up messages meanwhile, then run one more turn to report the task, and exit once stdin is closed.
+    import queue
+    import threading
+
+    lines: queue.Queue = queue.Queue()
+
+    def read_stdin():
+        for ln in sys.stdin:
+            lines.put(ln)
+        lines.put(None)
+
+    threading.Thread(target=read_stdin, daemon=True).start()
+    task = {"task_id": "bg1", "description": "Run the tests", "task_type": "local_bash"}
+
+    def turn(text):
+        out({"type": "system", "subtype": "init", "session_id": session, "model": flag("--model") or "default"})
+        out(delta(text))
+        out({"type": "result", "is_error": False, "result": text, "total_cost_usd": 0.01, "duration_ms": 5,
+             "permission_denials": [], "session_id": session, "usage": {"input_tokens": 10, "output_tokens": 2}})
+
+    out({"type": "system", "subtype": "background_tasks_changed", "tasks": [task]})
+    out({"type": "system", "subtype": "task_started", **task, "is_backgrounded": True})
+    out(delta("started"))
+    out({"type": "result", "is_error": False, "result": "started", "total_cost_usd": 0.01, "duration_ms": 5,
+         "permission_denials": [], "session_id": session, "usage": {"input_tokens": 10, "output_tokens": 2}})
+    deadline = time.time() + float(os.environ.get("FAKE_BG_SECONDS", "3"))
+    finished = eof = False
+    while not (finished and eof):
+        try:
+            ln = lines.get(timeout=None if finished else max(0.0, deadline - time.time()))
+        except queue.Empty:
+            finished = True
+            out({"type": "system", "subtype": "task_notification", "task_id": "bg1", "status": "completed"})
+            out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+            turn("notified")
+            continue
+        if ln is None:
+            eof = True
+            continue
+        try:
+            text = json.loads(ln).get("message", {}).get("content", "")
+        except ValueError:
+            continue
+        if os.environ.get("FAKE_LOG"):
+            with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"agent": "claude", "follow_up": text}) + "\n")
+        turn("followup: " + text)
     sys.exit(0)
 
 if "SLOW" in prompt:

@@ -21,6 +21,7 @@ from typing import AsyncIterator
 
 from .. import config
 from ._cmd import extra_args
+from ..proc import new_group_kwargs
 
 MODES = {
     "readonly": ["-s", "read-only"],
@@ -131,6 +132,14 @@ class _Parser:
                     self.tools_seen.add(iid)
                     cmd = item.get("command") or ""
                     out.append({"type": "tool_use", "id": iid, "name": "command_execution", "input": {"command": cmd}})
+            elif itype in ("collab_tool_call", "agent_call", "mcp_tool_call") and iid:
+                if iid not in self.tools_seen:
+                    self.tools_seen.add(iid)
+                    tool_name = item.get("tool") or item.get("name") or itype
+                    tool_input = item.get("arguments") or item.get("input") or {
+                        k: v for k, v in item.items() if k not in ("id", "type", "status", "result", "output", "error")
+                    }
+                    out.append({"type": "tool_use", "id": iid, "name": tool_name, "input": tool_input})
         elif t == "item.completed":
             item = o.get("item") or {}
             itype = item.get("type")
@@ -148,6 +157,23 @@ class _Parser:
                 if len(raw_out) > MAX_RESULT_CHARS:
                     raw_out = raw_out[:MAX_RESULT_CHARS] + "\n… (truncated)"
                 is_err = item.get("exit_code") != 0 or item.get("status") == "failed"
+                out.append({"type": "tool_result", "id": iid, "text": raw_out, "is_error": is_err})
+            elif itype in ("collab_tool_call", "agent_call", "mcp_tool_call") and iid:
+                if iid not in self.tools_seen:
+                    self.tools_seen.add(iid)
+                    tool_name = item.get("tool") or item.get("name") or itype
+                    tool_input = item.get("arguments") or item.get("input") or {
+                        k: v for k, v in item.items() if k not in ("id", "type", "status", "result", "output", "error")
+                    }
+                    out.append({"type": "tool_use", "id": iid, "name": tool_name, "input": tool_input})
+                raw_val = item.get("output") if item.get("output") is not None else item.get("result")
+                if isinstance(raw_val, (dict, list)):
+                    raw_out = json.dumps(raw_val)
+                else:
+                    raw_out = "" if raw_val is None else str(raw_val)
+                if len(raw_out) > MAX_RESULT_CHARS:
+                    raw_out = raw_out[:MAX_RESULT_CHARS] + "\n… (truncated)"
+                is_err = item.get("status") == "failed" or bool(item.get("error"))
                 out.append({"type": "tool_result", "id": iid, "text": raw_out, "is_error": is_err})
             elif itype == "error":
                 self.notes.append(item.get("message") or "")
@@ -314,6 +340,7 @@ class CodexProvider:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=1 << 25,
+            **new_group_kwargs(),
         )
         run.proc = proc
         stderr = bytearray()

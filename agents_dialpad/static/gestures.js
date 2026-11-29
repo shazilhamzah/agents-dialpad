@@ -168,9 +168,146 @@
     };
   }
 
+  function stepSpring(state, target, opts = {}) {
+    const stiffness = opts.stiffness ?? 320;
+    const damping = opts.damping ?? 28;
+    const mass = opts.mass ?? 1;
+    const precision = opts.precision ?? 0.01;
+    const dt = Math.min(0.05, Math.max(0.001, opts.dt ?? (1 / 60)));
+
+    const x = Number(state?.value ?? 0);
+    const v = Number(state?.velocity ?? 0);
+    const displacement = x - target;
+    const springForce = -stiffness * displacement;
+    const dampingForce = -damping * v;
+    const accel = (springForce + dampingForce) / mass;
+    const nextV = v + accel * dt;
+    const nextX = x + nextV * dt;
+
+    if (Math.abs(nextV) < precision && Math.abs(target - nextX) < precision) {
+      return { value: target, velocity: 0, done: true };
+    }
+    return { value: nextX, velocity: nextV, done: false };
+  }
+
+  function createSpring(initial = 0, opts = {}) {
+    let value = Number(initial) || 0;
+    let velocity = 0;
+    let target = value;
+    let rafId = null;
+    let lastTs = 0;
+    const onUpdate = typeof opts.onUpdate === 'function' ? opts.onUpdate : () => {};
+    const onRest = typeof opts.onRest === 'function' ? opts.onRest : () => {};
+
+    const isReduced = () => {
+      if (typeof opts.reducedMotion === 'boolean') return opts.reducedMotion;
+      return typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    };
+
+    const cancelRaf = () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = null;
+      lastTs = 0;
+    };
+
+    const tick = (ts) => {
+      const dt = lastTs ? (ts - lastTs) / 1000 : (1 / 60);
+      lastTs = ts;
+      const next = stepSpring({ value, velocity }, target, { ...opts, dt });
+      value = next.value;
+      velocity = next.velocity;
+      onUpdate(value);
+      if (next.done) {
+        rafId = null;
+        lastTs = 0;
+        onRest(value);
+      } else if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    return {
+      // withVelocity (units per second) hands over the finger's speed on release, so a flick keeps its momentum.
+      setTarget(nextTarget, withVelocity) {
+        target = Number(nextTarget) || 0;
+        if (typeof withVelocity === 'number' && Number.isFinite(withVelocity)) velocity = withVelocity;
+        if (isReduced() || typeof requestAnimationFrame !== 'function') {
+          cancelRaf();
+          value = target;
+          velocity = 0;
+          onUpdate(value);
+          onRest(value);
+          return;
+        }
+        if (rafId === null) {
+          lastTs = 0;
+          rafId = requestAnimationFrame(tick);
+        }
+      },
+      snap(nextValue) {
+        cancelRaf();
+        value = Number(nextValue) || 0;
+        target = value;
+        velocity = 0;
+        onUpdate(value);
+      },
+      stop() {
+        cancelRaf();
+        velocity = 0;
+      },
+      getState() {
+        return { value, velocity, target, active: rafId !== null };
+      },
+    };
+  }
+
+  function pointInSafeTriangle(point, origin, rect, buffer = 8) {
+    if (!point || !origin || !rect) return false;
+    const px = point.x;
+    const py = point.y;
+    // Already inside the submenu rectangle (with buffer)
+    if (
+      px >= rect.left - buffer &&
+      px <= rect.right + buffer &&
+      py >= rect.top - buffer &&
+      py <= rect.bottom + buffer
+    ) {
+      return true;
+    }
+
+    const onLeftSide = origin.x <= rect.left;
+    const onRightSide = origin.x >= rect.right;
+    if (!onLeftSide && !onRightSide) return false;
+
+    const edgeX = onLeftSide ? rect.left : rect.right;
+    const ax = origin.x;
+    const ay = origin.y;
+    const bx = edgeX;
+    const by = rect.top - buffer;
+    const cx = edgeX;
+    const cy = rect.bottom + buffer;
+
+    const sign = (p1x, p1y, p2x, p2y, p3x, p3y) =>
+      (p1x - p3x) * (p2y - p3y) - (p2x - p3x) * (p1y - p3y);
+
+    const d1 = sign(px, py, ax, ay, bx, by);
+    const d2 = sign(px, py, bx, by, cx, cy);
+    const d3 = sign(px, py, cx, cy, ax, ay);
+    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(hasNeg && hasPos);
+  }
+
   return {
     zoomAroundPoint,
     clampPan,
     attachPinchPan,
+    stepSpring,
+    createSpring,
+    pointInSafeTriangle,
   };
 });

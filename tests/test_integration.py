@@ -474,7 +474,7 @@ def test_other_modes_are_unchanged(env, calls):
         turn(client, h, cid_ro, "test readonly")
         wait_until_idle(client, h, cid_ro)
         ro_call = calls()[-1]
-        assert "--input-format" not in ro_call["argv"]
+        assert ro_call["argv"][ro_call["argv"].index("--input-format") + 1] == "stream-json"  # follow-ups
         assert "--permission-prompts" not in ro_call["argv"]
         assert "--permission-prompt-tool" not in ro_call["argv"]
         assert ro_call["prompt"] == "test readonly"
@@ -484,7 +484,7 @@ def test_other_modes_are_unchanged(env, calls):
         turn(client, h, cid_edit, "test edit")
         wait_until_idle(client, h, cid_edit)
         edit_call = calls()[-1]
-        assert "--input-format" not in edit_call["argv"]
+        assert edit_call["argv"][edit_call["argv"].index("--input-format") + 1] == "stream-json"  # follow-ups
         assert "--permission-prompts" not in edit_call["argv"]
         assert "--permission-prompt-tool" not in edit_call["argv"]
         assert edit_call["prompt"] == "test edit"
@@ -654,6 +654,35 @@ def test_stop_ends_a_running_reply(env):
             events = [json.loads(line) for line in r.iter_lines() if line and '"ping"' not in line]
         assert events[-1] == {"type": "done", "is_error": False, "stopped": True}
         assert "tick0" in text_of(events)                              # what arrived before the stop is kept
+
+
+def test_background_job_holding_the_pipe_does_not_keep_the_reply_running(env):
+    """The agent finished, but a background job it started still holds its stdout open."""
+    client, h = env()
+    with client:
+        client.app.state.runs.done_grace = 1.0
+        cid = new_chat(client, h)
+        t0 = time.time()
+        events = turn(client, h, cid, "BGJOB")
+        assert time.time() - t0 < 15
+        assert events[-1]["type"] == "done" and not events[-1].get("stopped")
+        wait_until_idle(client, h, cid, timeout=5)
+        assert client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "again"}).status_code == 202
+
+
+def test_stop_works_when_a_background_job_holds_the_pipe(env):
+    client, h = env()
+    with client:
+        client.app.state.runs.stop_grace = 1.0
+        cid = new_chat(client, h)
+        client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "BGJOB SLOW"})
+        time.sleep(1.5)
+        assert client.get(f"/api/chats/{cid}", headers=h).json()["running"] is True
+        client.post(f"/api/chats/{cid}/stop", headers=h)
+        wait_until_idle(client, h, cid, timeout=10)
+        with client.stream("GET", f"/api/chats/{cid}/stream?start=0", headers=h) as r:
+            events = [json.loads(line) for line in r.iter_lines() if line and '"ping"' not in line]
+        assert events[-1] == {"type": "done", "is_error": False, "stopped": True}
 
 
 def test_stream_can_be_replayed_from_an_offset(env):
@@ -2227,3 +2256,153 @@ def test_ui_files_are_revalidated(env):
         r = client.get(path)
         assert r.status_code == 200
         assert r.headers.get("cache-control") == "no-cache"
+
+
+# --------------------------------------------------------------------------- idempotency keys
+def test_create_chat_folder_device_and_message_replay_with_the_same_idempotency_key(env, calls):
+    client, h = env()
+    with client:
+        # New chat: a retry with the same key returns the same chat instead of a second one.
+        k = {**h, "Idempotency-Key": "chat-key-0001"}
+        body = {"provider": "claude", "project": "workspace", "mode": "readonly"}
+        c1 = client.post("/api/chats", headers=k, json=body)
+        c2 = client.post("/api/chats", headers=k, json=body)
+        assert c1.status_code == c2.status_code == 200
+        assert c1.json()["id"] == c2.json()["id"]
+        assert len(client.get("/api/chats", headers=h).json()["chats"]) == 1
+        # The same key with a different body is a different request.
+        other = client.post("/api/chats", headers=k, json={**body, "mode": "edit"})
+        assert other.status_code == 200 and other.json()["id"] != c1.json()["id"]
+        cid = c1.json()["id"]
+
+        # Folder: the retry gets the first answer, not "already exists".
+        fk = {**h, "Idempotency-Key": "folder-key-0001"}
+        f1 = client.post("/api/projects/workspace/folders", headers=fk, json={"name": "Bugs"})
+        f2 = client.post("/api/projects/workspace/folders", headers=fk, json={"name": "Bugs"})
+        assert f1.status_code == f2.status_code == 200
+        assert f2.json() == f1.json()
+        assert client.post("/api/projects/workspace/folders", headers=h, json={"name": "Bugs"}).status_code == 400
+
+        # Device: one record and one token, however many times the request is retried.
+        dk = {**h, "Idempotency-Key": "device-key-0001"}
+        d1 = client.post("/api/devices", headers=dk, json={"name": "Phone"})
+        d2 = client.post("/api/devices", headers=dk, json={"name": "Phone"})
+        assert d1.status_code == d2.status_code == 200
+        assert d1.json()["device"]["id"] == d2.json()["device"]["id"]
+        assert d1.json()["url"] == d2.json()["url"]
+        assert len(client.get("/api/devices", headers=h).json()["devices"]) == 1
+
+        # Message: a resend after a lost response replays the first run instead of starting another.
+        mk = {**h, "Idempotency-Key": "msg-key-0001"}
+        m1 = client.post(f"/api/chats/{cid}/messages", headers=mk, json={"text": "hello"})
+        assert m1.status_code == 202
+        wait_until_idle(client, h, cid)
+        m2 = client.post(f"/api/chats/{cid}/messages", headers=mk, json={"text": "hello"})
+        assert m2.status_code == 202
+        assert m2.json()["run_id"] == m1.json()["run_id"]
+        wait_until_idle(client, h, cid)
+        chat = client.get(f"/api/chats/{cid}", headers=h).json()
+        assert [m["role"] for m in chat["messages"]] == ["user", "assistant"]
+        assert len(calls()) == 1
+
+
+def _events(client, h, cid):
+    with client.stream("GET", f"/api/chats/{cid}/stream?start=0", headers=h) as r:
+        return [json.loads(line) for line in r.iter_lines() if line and '"ping"' not in line]
+
+
+def _wait_waiting(client, h, cid, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        if client.get(f"/api/chats/{cid}", headers=h).json().get("waiting"):
+            return
+        time.sleep(0.05)
+    raise AssertionError("agent never started waiting on its background task")
+
+
+def test_empty_first_turn_of_a_resumed_session_does_not_end_the_reply(env, monkeypatch):
+    """A resumed session can print an empty result before the real turn. The reply must not be cut off after the
+    grace period while the real turn is still busy (a long foreground command prints nothing for minutes)."""
+    monkeypatch.setenv("FAKE_QUIET_SECONDS", "2")
+    client, h = env()
+    with client:
+        client.app.state.runs.done_grace = 0.5
+        cid = new_chat(client, h)
+        events = turn(client, h, cid, "EMPTYFIRST")
+        assert "pong" in text_of(events)                                   # the real turn was not killed
+        dones = [e for e in events if e["type"] == "done"]
+        assert len(dones) == 1 and dones[0]["result"].startswith("pong")   # no empty footer mid-reply
+        assert not dones[0].get("stopped")
+
+
+def test_reply_waits_for_the_agents_background_task(env, monkeypatch):
+    """`claude -p` stays alive while a background task it started runs, then reports on it in another turn."""
+    monkeypatch.setenv("FAKE_BG_SECONDS", "2")
+    client, h = env()
+    with client:
+        client.app.state.runs.done_grace = 0.5
+        cid = new_chat(client, h)
+        events = turn(client, h, cid, "BGTASK")
+        assert text_of(events) == "startednotified"
+        assert [e["type"] for e in events].count("done") == 2
+        waits = [e["waiting"] for e in events if e["type"] == "background"]
+        assert True in waits and waits[-1] is False
+        wait_until_idle(client, h, cid)
+        saved = client.get(f"/api/chats/{cid}", headers=h).json()["messages"]
+        assert [m["role"] for m in saved] == ["user", "assistant"]
+        assert not any(e["type"] == "background" for e in saved[-1]["events"])
+
+
+def test_follow_up_while_waiting_goes_to_the_same_agent(env, monkeypatch, calls):
+    """A message sent while the agent waits on its background task must not kill the task: it goes into the
+    live agent, starts a new reply, and the task's report still arrives."""
+    monkeypatch.setenv("FAKE_BG_SECONDS", "3")
+    client, h = env()
+    with client:
+        client.app.state.runs.done_grace = 0.5
+        cid = new_chat(client, h)
+        assert client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "BGTASK"}).status_code == 202
+        _wait_waiting(client, h, cid)
+        r = client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "check again"})
+        assert r.status_code == 202 and r.json()["follow_up"] is True
+        events = _events(client, h, cid)
+        assert text_of(events) == "followup: check againnotified"
+        wait_until_idle(client, h, cid)
+        launches = [c for c in calls() if "argv" in c]
+        assert len(launches) == 1                                         # one agent process for both messages
+        assert [c["follow_up"] for c in calls() if "follow_up" in c] == ["check again"]
+        msgs = client.get(f"/api/chats/{cid}", headers=h).json()["messages"]
+        assert [m["role"] for m in msgs] == ["user", "assistant", "user", "assistant"]
+        assert text_of(msgs[1]["events"]) == "started"
+        assert text_of(msgs[3]["events"]) == "followup: check againnotified"
+        assert msgs[2]["text"] == "check again"
+
+
+def test_follow_up_refused_when_mode_changed(env, monkeypatch):
+    monkeypatch.setenv("FAKE_BG_SECONDS", "30")
+    client, h = env(allow_full_access=True)
+    with client:
+        cid = new_chat(client, h, mode="edit")
+        client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "BGTASK"})
+        _wait_waiting(client, h, cid)
+        assert client.patch(f"/api/chats/{cid}", headers=h, json={"model": "claude-haiku-5-5"}).status_code == 200
+        r = client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "hi"})
+        assert r.status_code == 409 and "background task" in r.json()["detail"]
+        client.post(f"/api/chats/{cid}/stop", headers=h)
+        wait_until_idle(client, h, cid, timeout=10)
+
+
+def test_stop_while_waiting_ends_the_agent_and_its_task(env, monkeypatch):
+    monkeypatch.setenv("FAKE_BG_SECONDS", "30")
+    client, h = env()
+    with client:
+        cid = new_chat(client, h)
+        client.post(f"/api/chats/{cid}/messages", headers=h, json={"text": "BGTASK"})
+        _wait_waiting(client, h, cid)
+        t0 = time.time()
+        client.post(f"/api/chats/{cid}/stop", headers=h)
+        wait_until_idle(client, h, cid, timeout=10)
+        assert time.time() - t0 < 10
+        events = _events(client, h, cid)
+        assert text_of(events) == "started"
+        assert events[-1]["type"] == "done"

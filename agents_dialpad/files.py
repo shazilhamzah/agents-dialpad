@@ -1,8 +1,10 @@
 """File operations for project browsing and viewing."""
 from __future__ import annotations
 
+import ctypes
 import fnmatch
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -564,3 +566,274 @@ def _sweep_dir(folder: Path, *, depth: int, max_depth: int, cutoff: float) -> No
                     continue
     except OSError:
         return
+
+
+WINDOWS_SYSTEM_DIRS = frozenset({
+    "$recycle.bin",
+    "system volume information",
+    "recovery",
+    "config.msi",
+    "documents and settings",
+})
+
+
+def is_forbidden_project_dir(
+    path: Path,
+    data_dir: Path,
+    *,
+    allow_existing_paths: set[str] | None = None,
+) -> bool:
+    """Return True if path is inside Dialpad's internal data_dir or sensitive credential dirs."""
+    try:
+        resolved_target = path.resolve()
+        resolved_data = data_dir.resolve()
+    except OSError:
+        return True
+
+    norm_str = os.path.normcase(str(resolved_target))
+    if allow_existing_paths and norm_str in allow_existing_paths:
+        return False
+
+    norm_target = Path(norm_str)
+    norm_data = Path(os.path.normcase(str(resolved_data)))
+    try:
+        if norm_target == norm_data or norm_target.is_relative_to(norm_data):
+            return True
+    except (ValueError, AttributeError):
+        return True
+
+    deny_dirs_lower = {d.lower() for d in DENY_DIRS}
+    for part in resolved_target.parts:
+        pl = part.lower()
+        if pl == ".git" or pl in deny_dirs_lower:
+            return True
+    return False
+
+
+def _windows_drives() -> list[dict[str, str]]:
+    """Return accessible Windows drive roots as quick-jump entries."""
+    if os.name != "nt":
+        return []
+    out: list[dict[str, str]] = []
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        mask = kernel32.GetLogicalDrives()
+        for idx in range(26):
+            if not (mask & (1 << idx)):
+                continue
+            letter = chr(ord("A") + idx)
+            root = f"{letter}:\\"
+            dtype = kernel32.GetDriveTypeW(root)
+            if dtype in (2, 3, 4) and os.path.isdir(root):
+                out.append({"label": root, "path": root, "kind": "drive"})
+    except Exception:
+        pass
+    if not out:
+        anchor = Path.home().anchor or "C:\\"
+        if os.path.isdir(anchor):
+            out.append({"label": anchor, "path": anchor, "kind": "drive"})
+    return out
+
+
+def fs_roots(extra_dirs: list[str] | None = None) -> dict[str, Any]:
+    """Return quick-jump root directories and the default starting path for the folder picker."""
+    home = Path.home()
+    docs = home / "Documents"
+    default_path = docs if docs.is_dir() else home
+
+    candidates: list[tuple[str, Path, str]] = [
+        ("Documents", docs, "place"),
+        ("Home", home, "place"),
+        ("Desktop", home / "Desktop", "place"),
+        ("Downloads", home / "Downloads", "place"),
+    ]
+    if isinstance(extra_dirs, list):
+        for raw in extra_dirs:
+            if isinstance(raw, str) and raw.strip():
+                p = Path(raw).expanduser()
+                candidates.append((p.name or str(p), p, "place"))
+
+    roots: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def add_root(label: str, p: Path, kind: str) -> None:
+        try:
+            if not p.is_dir():
+                return
+            res = p.resolve()
+        except OSError:
+            return
+        key = os.path.normcase(str(res))
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append({"label": label, "path": str(res), "kind": kind})
+
+    for label, p, kind in candidates:
+        add_root(label, p, kind)
+
+    if os.name == "nt":
+        for drv in _windows_drives():
+            add_root(drv["label"], Path(drv["path"]), "drive")
+    else:
+        add_root("/", Path("/"), "drive")
+        if sys.platform == "darwin":
+            add_root("Volumes", Path("/Volumes"), "drive")
+
+    try:
+        default_str = str(default_path.resolve())
+    except OSError:
+        default_str = str(home)
+    return {"default": default_str, "roots": roots}
+
+
+def _fs_crumbs(resolved: Path) -> list[dict[str, str]]:
+    """Build cumulative breadcrumb entries from a resolved directory path."""
+    parts = resolved.parts
+    if not parts:
+        return [{"label": str(resolved), "path": str(resolved)}]
+    crumbs: list[dict[str, str]] = []
+    cur = Path(parts[0])
+    crumbs.append({"label": parts[0], "path": str(cur)})
+    for part in parts[1:]:
+        cur = cur / part
+        crumbs.append({"label": part, "path": str(cur)})
+    return crumbs
+
+
+def _proj_map_by_norm(projects: dict[str, str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in (projects or {}).items():
+        try:
+            out[os.path.normcase(str(Path(v).resolve()))] = k
+        except OSError:
+            continue
+    return out
+
+
+def browse_dirs(
+    raw_path: str,
+    *,
+    data_dir: Path,
+    projects: dict[str, str],
+    show_hidden: bool = False,
+) -> dict[str, Any]:
+    """List subdirectories of any non-forbidden host path for the Open Folder picker."""
+    if not isinstance(raw_path, str) or "\0" in raw_path:
+        raise ValueError("Invalid path")
+
+    if not raw_path.strip():
+        home = Path.home()
+        docs = home / "Documents"
+        candidate = docs if docs.is_dir() else home
+    else:
+        candidate = Path(raw_path.strip()).expanduser()
+
+    try:
+        target = candidate.resolve()
+    except OSError as e:
+        raise FileNotFoundError("Folder not found") from e
+
+    if not target.exists():
+        raise FileNotFoundError("Folder not found")
+    if not target.is_dir():
+        raise ValueError("That path is not a folder")
+
+    proj_by_norm = _proj_map_by_norm(projects)
+    allowed = set(proj_by_norm)
+    if is_forbidden_project_dir(target, data_dir, allow_existing_paths=allowed):
+        raise PermissionError("That folder cannot be opened")
+
+    deny_dirs_lower = {d.lower() for d in DENY_DIRS}
+    raw_dirs: list[dict[str, Any]] = []
+    try:
+        with os.scandir(target) as it:
+            for entry in it:
+                name = entry.name
+                nl = name.lower()
+                if nl == ".git" or nl in deny_dirs_lower:
+                    continue
+                if os.name == "nt" and nl in WINDOWS_SYSTEM_DIRS:
+                    continue
+                if not show_hidden and name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=True):
+                        continue
+                    entry_res = Path(entry.path).resolve()
+                    if is_forbidden_project_dir(entry_res, data_dir, allow_existing_paths=allowed):
+                        continue
+                    norm_entry = os.path.normcase(str(entry_res))
+                    try:
+                        is_git = (entry_res / ".git").exists()
+                    except OSError:
+                        is_git = False
+                    raw_dirs.append({
+                        "name": name,
+                        "path": str(entry_res),
+                        "is_git": is_git,
+                        "existing_project": proj_by_norm.get(norm_entry),
+                    })
+                except (OSError, PermissionError):
+                    continue
+    except PermissionError as e:
+        raise PermissionError("Permission denied") from e
+    except OSError as e:
+        raise FileNotFoundError("Folder not found") from e
+
+    raw_dirs.sort(key=lambda x: x["name"].lower())
+    truncated = len(raw_dirs) > MAX_LIST
+    if truncated:
+        raw_dirs = raw_dirs[:MAX_LIST]
+
+    norm_target = os.path.normcase(str(target))
+    try:
+        target_is_git = (target / ".git").exists()
+    except OSError:
+        target_is_git = False
+
+    parent_str = str(target.parent) if target.parent != target else None
+    return {
+        "path": str(target),
+        "name": target.name or str(target),
+        "parent": parent_str,
+        "crumbs": _fs_crumbs(target),
+        "is_git": target_is_git,
+        "existing_project": proj_by_norm.get(norm_target),
+        "entries": raw_dirs,
+        "truncated": truncated,
+    }
+
+
+def create_fs_dir(
+    parent_raw: str,
+    name: str,
+    *,
+    data_dir: Path,
+    projects: dict[str, str],
+) -> dict[str, str]:
+    """Create a new subfolder under parent_raw for the Open Folder picker."""
+    if not isinstance(parent_raw, str) or not parent_raw.strip() or "\0" in parent_raw:
+        raise ValueError("Invalid parent folder")
+    try:
+        parent = Path(parent_raw.strip()).expanduser().resolve()
+    except OSError as e:
+        raise FileNotFoundError("Parent folder not found") from e
+    if not parent.exists():
+        raise FileNotFoundError("Parent folder not found")
+    if not parent.is_dir():
+        raise ValueError("Parent path is not a folder")
+
+    allowed = set(_proj_map_by_norm(projects))
+    if is_forbidden_project_dir(parent, data_dir, allow_existing_paths=allowed):
+        raise PermissionError("Cannot create folders inside that location")
+
+    clean = clean_entry_name(name)
+    dest = parent / clean
+    if dest.exists():
+        raise FileExistsError("A file or folder with that name already exists")
+    if is_forbidden_project_dir(dest, data_dir, allow_existing_paths=allowed):
+        raise PermissionError("Cannot create that folder")
+
+    dest.mkdir()
+    return {"name": clean, "path": str(dest.resolve())}

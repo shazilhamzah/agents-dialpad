@@ -144,6 +144,9 @@ Everything lives in `config.json` in the data folder (see [`config.example.json`
 | `file_upload` | Allow uploading files and creating folders in project folders from the Files browser on the phone. Needs `file_viewer`. Default `true`. |
 | `file_upload_max_mb` | Largest single file the phone may upload into a project folder, in MB. Default `200`. |
 | `cloud_controls` | When the server runs on an Azure VM, show a Cloud badge and a "Deallocate now" button on the phone (needs a managed identity with Virtual Machine Contributor on the VM; see `agents_dialpad/cloud.py`). Hidden automatically on a normal computer. Default `true`. |
+| `terminals` | Enable interactive host terminals from the phone. Default `true`. |
+| `terminal_max_sessions` | Maximum concurrent live terminal sessions (`1`–`32`). Default `8`. |
+| `terminal_shells` | Optional list of extra custom shells or REPLs (`id`, `label`, `argv`, `prompt`, `echoes_input`). Default `[]`. |
 
 ### Access token
 
@@ -329,6 +332,15 @@ Browse and open project files from the phone (**More → Files** in any chat):
 - **Limits:** Directory listings are capped at 1,000 entries. Text previews are capped at 1 MB (with full file download option). Large images and PDFs over 50 MB display a metadata card with Download only.
 - **Kill switch:** Disable file viewing globally by setting `"file_viewer": false` in `config.json`.
 
+## Interactive terminals
+
+Open **Terminals** from the sidebar menu, chat header, or `Ctrl+Shift+T` (`Cmd+Shift+T` on macOS) to start interactive shells and REPLs scoped to a configured project folder:
+
+- **Real pseudo-terminals:** Uses POSIX `pty` on Linux/macOS and Windows ConPTY via `pywinpty` on Windows, giving full Tab completion, shell history, ANSI colors, resize tracking, `Ctrl+C` interrupts, and full-screen terminal apps (such as `vim` or `less`). Falls back to pipe-based line editing automatically if no PTY backend is available.
+- **xterm.js frontend:** Lazy-loaded terminal emulator with clickable web links, copy/paste, adjustable font size, multi-tab sessions with close/undo, rename, and inline restart when a shell exits.
+- **Mobile extra keys:** On touch screens, a Termux-style toolbar above the terminal provides `ESC`, `TAB`, sticky `CTRL` and `ALT` modifiers, `HOME`/`END`, `PGUP`/`PGDN`, auto-repeating arrow keys, and a scrollable punctuation row with `^C` without dismissing the phone keyboard.
+- **Favorite commands:** Save, pin, filter, insert, or one-tap run recurring shell commands per shell and project.
+
 ## Scheduled prompts
 
 You can schedule recurring prompts in `config.json`:
@@ -379,6 +391,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately as desc
 This project includes vendored copies of third-party software:
 
 - **PDF.js** (version 4.10.38): Copyright Mozilla and individual contributors. Licensed under the Apache License, Version 2.0. Vendored files located in `agents_dialpad/static/vendor/pdfjs/` with their full license text in `agents_dialpad/static/vendor/pdfjs/LICENSE`.
+- **xterm.js** (`@xterm/xterm` 6.0.0, `@xterm/addon-fit` 0.11.0, `@xterm/addon-web-links` 0.12.0): Copyright The xterm.js authors. Licensed under the MIT License. Vendored files located in `agents_dialpad/static/vendor/xterm/` with their full license text in `agents_dialpad/static/vendor/xterm/LICENSE`.
 
 ## License
 

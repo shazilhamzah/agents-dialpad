@@ -5,12 +5,34 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const app = $('#app');
 const esc = Markdown.escapeHtml;
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(
+  (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || ''
+);
+function fmtKey(spec) {
+  const tUtil = window.TerminalUtil || (typeof TerminalUtil !== 'undefined' ? TerminalUtil : null);
+  return tUtil ? tUtil.formatShortcut(spec, IS_MAC) : spec;
+}
+function prefersReducedMotion() {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+function withViewTransition(fn) {
+  if (typeof document !== 'undefined' && typeof document.startViewTransition === 'function' && !prefersReducedMotion()) {
+    try {
+      return document.startViewTransition(() => fn());
+    } catch {
+      /* fallback */
+    }
+  }
+  return fn();
+}
 const LS = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
   del(k) { try { localStorage.removeItem(k); } catch { /* ignore */ } },
 };
-function toast(msg) {
+function toast(msg, opts = {}) {
   let t = $('#toast');
   if (!t) {   // it lived inside a dialog that has since been removed
     t = document.createElement('div');
@@ -20,13 +42,71 @@ function toast(msg) {
   const dlgs = $$('dialog[open]');
   const host = dlgs.length ? dlgs[dlgs.length - 1] : document.body;
   if (t.parentNode !== host) host.appendChild(t);
-  t.textContent = msg; t.classList.add('show');
-  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 3200);
+  clearTimeout(toast.t);
+  const actionLabel = opts && opts.actionLabel;
+  const onAction = opts && typeof opts.onAction === 'function' ? opts.onAction : null;
+  if (actionLabel && onAction) {
+    t.classList.add('has-action');
+    t.innerHTML = `<span class="toast-msg">${esc(msg)}</span><button type="button" class="toast-action">${esc(actionLabel)}</button>`;
+    const actBtn = $('.toast-action', t);
+    if (actBtn) {
+      actBtn.onclick = () => {
+        clearTimeout(toast.t);
+        t.classList.remove('show', 'has-action');
+        onAction();
+      };
+    }
+  } else {
+    t.classList.remove('has-action');
+    t.textContent = msg;
+  }
+  t.classList.add('show');
+  const duration = (opts && typeof opts.duration === 'number') ? opts.duration : (actionLabel ? 6000 : 3200);
+  toast.t = setTimeout(() => {
+    t.classList.remove('show', 'has-action');
+  }, duration);
+}
+
+function readCachedJSON(key, fallback) {
+  try {
+    const raw = LS.get(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeCachedJSON(key, value) {
+  try {
+    LS.set(key, JSON.stringify(value));
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+function scheduleDelayedSkeleton(el, htmlFn, delayMs = 300, stillLoading = null) {
+  let cancelled = false;
+  let shown = false;
+  const timer = setTimeout(() => {
+    if (cancelled || !el || !el.isConnected) return;
+    if (stillLoading && !stillLoading()) return;
+    shown = true;
+    el.setAttribute('aria-busy', 'true');
+    el.innerHTML = typeof htmlFn === 'function' ? htmlFn() : String(htmlFn || '');
+  }, delayMs);
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+    if (el && shown) el.removeAttribute('aria-busy');
+  };
 }
 
 /* One icon family: 24px grid, 1.75 stroke, round caps. Decorative, so hidden from screen readers. */
 const ICON = {
   plus: '<path d="M12 5v14M5 12h14"/>',
+  minus: '<path d="M5 12h14"/>',
   cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
   upload: '<path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>',
   back: '<path d="m15 18-6-6 6-6"/>',
@@ -67,6 +147,10 @@ const ICON = {
   outline: '<line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>',
   grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>',
   moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+  network: '<rect x="9" y="2" width="6" height="5" rx="1"/><rect x="2" y="17" width="6" height="5" rx="1"/><rect x="16" y="17" width="6" height="5" rx="1"/><path d="M12 7v5M5 17v-3a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3"/>',
+  zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+  play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
 };
 const icon = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${ICON[n]}</svg>`;
 
@@ -178,7 +262,20 @@ async function uploadFile(chatId, file) {
   }
   return r.json();
 }
-const postJSON = async (p, b) => (await api(p, { method: 'POST', body: JSON.stringify(b) })).json();
+const postJSON = async (p, b, o = {}) => (await api(p, { ...o, method: 'POST', body: JSON.stringify(b) })).json();
+/* Idempotency keys for anything that creates a record (a chat, a message, a folder, a device): one key is made when
+   the user starts the action and is sent with every retry of it, so a request whose answer got lost is never done
+   twice. The button stays disabled while the request runs. */
+function newIdemKey() {
+  const tUtil = window.TerminalUtil || (typeof TerminalUtil !== 'undefined' ? TerminalUtil : null);
+  return tUtil ? tUtil.makeIdempotencyKey() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+const idemHeaders = (key) => ({ headers: { 'Idempotency-Key': key } });
+function setBusy(btn, on) {
+  if (!btn) return;
+  btn.disabled = on;
+  if (on) btn.setAttribute('aria-busy', 'true'); else btn.removeAttribute('aria-busy');
+}
 function forgetToken() { LS.del('ag_token'); token = null; }
 
 /* ===================== state ===================== */
@@ -197,6 +294,7 @@ function folderKey(project, folder) {
 }
 
 const state = {
+  chatCache: new Map(),   // chat id -> last full chat seen this session (stale-while-revalidate)
   chats: [],
   folders: {},
   collapsedProjects: loadCollapsedSet('ag_collapsed_projects'),
@@ -213,6 +311,10 @@ const state = {
   lockIdleMinutes: 5,
   lockChecked: false,
   fileDirs: {},
+  termHistory: {},
+  termFavorites: [],
+  termViewer: null,
+  subagentsViewer: null,
 };
 let cur = null;           // the open chat view (see createChatView)
 
@@ -234,7 +336,13 @@ function maybeReloadForSwUpdate() {
   location.reload();
 }
 
+let ignorePopstate = 0;
+
 window.addEventListener('popstate', () => {
+  if (ignorePopstate > 0) {
+    ignorePopstate--;
+    return;
+  }
   const dlgs = $$('dialog[open]');
   if (dlgs.length) {
     const top = dlgs[dlgs.length - 1];
@@ -259,7 +367,8 @@ function openSheet(html, label) {
     dlg.remove();
     updateSheetOpen();
     if (!dlg._closedByPopstate && dlg._pushedHistory && history.state && history.state.sheet) {
-      try { history.back(); } catch {}
+      ignorePopstate++;
+      try { history.back(); } catch { ignorePopstate = Math.max(0, ignorePopstate - 1); }
     }
     if (originElement && originElement.focus) {
       try { originElement.focus(); } catch {}
@@ -269,10 +378,40 @@ function openSheet(html, label) {
   dlg.addEventListener('click', (e) => {
     if (e.target === dlg || e.target.closest('[data-close]')) dlg.close();   // tap the scrim, or any Close/Done/Cancel button
   });
+  const gest = window.Gestures || (typeof Gestures !== 'undefined' ? Gestures : null);
   let y0 = null;
   let t0 = 0;
   let lastY = 0;
   let lastT = 0;
+  let instVel = 0;
+  // Open, drag, snap back and dismiss all run on one spring, so a grab mid-animation picks the sheet up where it
+  // is and a flick keeps its speed. On phones the sheet also rides above the keyboard (--keyboard-h).
+  let closing = false;
+  const onPhone = () => !!(window.matchMedia && window.matchMedia('(max-width: 599px)').matches);
+  const setY = (y) => {
+    if (y <= 0.5) { dlg.style.transform = ''; return; }
+    dlg.style.transform = onPhone()
+      ? `translateY(calc(${y.toFixed(1)}px - var(--keyboard-h, 0px)))`
+      : `translateY(${y.toFixed(1)}px)`;
+  };
+  const sheetSpring = (gest && gest.createSpring)
+    ? gest.createSpring(0, {
+        stiffness: 380,
+        damping: 32,
+        onUpdate: (y) => {
+          if (y0 === null) setY(y);
+        },
+        onRest: () => {
+          if (y0 !== null) return;
+          dlg.style.transition = '';   // hand the keyboard offset back to the CSS transition
+          if (closing) { closing = false; dlg.close(); } else dlg.style.transform = '';
+        },
+      })
+    : null;
+
+  dlg.addEventListener('close', () => {
+    if (sheetSpring) sheetSpring.stop();
+  });
 
   const onPointerDown = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
@@ -282,10 +421,14 @@ function openSheet(html, label) {
     const isHeader = e.target.closest('h2, .lede') || (e.clientY - rect.top <= 64);
     if (!isGrab && !isHeader) return;
 
-    y0 = e.clientY;
+    const curOffset = sheetSpring ? sheetSpring.getState().value : 0;
+    if (sheetSpring) sheetSpring.stop();
+    closing = false;
+    y0 = e.clientY - curOffset;
     t0 = performance.now();
-    lastY = y0;
+    lastY = e.clientY;
     lastT = t0;
+    instVel = 0;
     dlg.setPointerCapture(e.pointerId);
     dlg.style.animation = 'none';
     dlg.style.transition = 'none';
@@ -293,23 +436,32 @@ function openSheet(html, label) {
 
   const onPointerMove = (e) => {
     if (y0 === null) return;
+    const now = performance.now();
+    const segDt = Math.max(1, now - lastT);
+    instVel = (e.clientY - lastY) / segDt;
     lastY = e.clientY;
-    lastT = performance.now();
+    lastT = now;
     const dy = Math.max(0, e.clientY - y0);
-    dlg.style.transform = dy > 0 ? `translateY(${dy}px)` : '';
+    if (sheetSpring) sheetSpring.snap(dy);
+    setY(dy);
   };
 
   const onPointerEnd = (e) => {
     if (y0 === null) return;
-    const dy = e.clientY - y0;
+    const dy = Math.max(0, e.clientY - y0);
     const dt = Math.max(1, performance.now() - t0);
-    const velocity = dy / dt;
+    const avgVel = dy / dt;
+    const velocity = Math.max(avgVel, instVel);
     y0 = null;
-    dlg.style.transition = '';
-    if (dy > 90 || (velocity >= 0.5 && dy > 15)) {
-      dlg.close();
+    if (!sheetSpring) dlg.style.transition = '';   // with a spring, the CSS transition stays off until it rests
+    const dismiss = dy > 90 || (velocity >= 0.45 && dy > 18);
+    if (!sheetSpring) {
+      if (dismiss) dlg.close(); else dlg.style.transform = '';
+    } else if (dismiss) {
+      closing = true;   // slide the rest of the way out at the finger's speed, then close
+      sheetSpring.setTarget(dlg.getBoundingClientRect().height + 24, Math.max(velocity, 0.8) * 1000);
     } else {
-      dlg.style.transform = '';
+      sheetSpring.setTarget(0, instVel * 1000);
     }
   };
 
@@ -319,6 +471,11 @@ function openSheet(html, label) {
   dlg.addEventListener('pointercancel', onPointerEnd);
   dlg.showModal();
   updateSheetOpen();
+  if (sheetSpring && onPhone()) {
+    dlg.style.transition = 'none';   // the spring sets every frame; a CSS transition would lag behind it
+    sheetSpring.snap(dlg.getBoundingClientRect().height || 400);   // start below the screen edge (no CSS keyframes)
+    sheetSpring.setTarget(0);
+  }
   return dlg;
 }
 
@@ -339,7 +496,8 @@ function openViewer(label) {
     dlg.remove();
     updateSheetOpen();
     if (!dlg._closedByPopstate && dlg._pushedHistory && history.state && history.state.sheet) {
-      try { history.back(); } catch {}
+      ignorePopstate++;
+      try { history.back(); } catch { ignorePopstate = Math.max(0, ignorePopstate - 1); }
     }
     if (originElement && originElement.focus) {
       try { originElement.focus(); } catch {}
@@ -348,17 +506,46 @@ function openViewer(label) {
   });
 
   // Swipe from the left edge (first 24 px) to go back / dismiss
+  const gest = window.Gestures || (typeof Gestures !== 'undefined' ? Gestures : null);
   let startX = null;
   let startY = null;
   let isEdgeSwipe = false;
+  let lastX = 0;
+  let lastT = 0;
+  let instVel = 0;
+  let closing = false;
+  const onPhone = () => !!(window.matchMedia && window.matchMedia('(max-width: 599px)').matches);
+  const viewerSpring = (gest && gest.createSpring)
+    ? gest.createSpring(0, {
+        stiffness: 380,
+        damping: 32,
+        onUpdate: (x) => {
+          if (!isEdgeSwipe) dlg.style.transform = x > 0.5 ? `translateX(${x.toFixed(1)}px)` : '';
+        },
+        onRest: () => {
+          if (isEdgeSwipe) return;
+          if (closing) { closing = false; dlg.close(); } else dlg.style.transform = '';
+        },
+      })
+    : null;
+
+  dlg.addEventListener('close', () => {
+    if (viewerSpring) viewerSpring.stop();
+  });
 
   dlg.addEventListener('pointerdown', (e) => {
     if (e.button !== undefined && e.button !== 0) return;
     const rect = dlg.getBoundingClientRect();
     const relX = e.clientX - rect.left;
     if (relX <= 24) {
-      startX = e.clientX;
+      const curX = viewerSpring ? viewerSpring.getState().value : 0;
+      if (viewerSpring) viewerSpring.stop();
+      closing = false;
+      startX = e.clientX - curX;
       startY = e.clientY;
+      lastX = e.clientX;
+      lastT = performance.now();
+      instVel = 0;
       isEdgeSwipe = true;
       dlg.style.transition = 'none';
     }
@@ -366,14 +553,20 @@ function openViewer(label) {
 
   dlg.addEventListener('pointermove', (e) => {
     if (!isEdgeSwipe || startX === null) return;
+    const now = performance.now();
+    instVel = (e.clientX - lastX) / Math.max(1, now - lastT);
+    lastX = e.clientX;
+    lastT = now;
     const dx = e.clientX - startX;
     const dy = Math.abs(e.clientY - startY);
     if (dy > Math.max(20, dx * 1.5)) {
       isEdgeSwipe = false;
-      dlg.style.transform = '';
+      if (viewerSpring) viewerSpring.setTarget(0);
+      else dlg.style.transform = '';
       return;
     }
     if (dx > 0) {
+      if (viewerSpring) viewerSpring.snap(dx);
       dlg.style.transform = `translateX(${dx}px)`;
     }
   });
@@ -385,10 +578,14 @@ function openViewer(label) {
     startX = null;
     startY = null;
     dlg.style.transition = '';
-    if (dx > 80) {
-      dlg.close();
+    const dismiss = dx > 80 || (instVel >= 0.45 && dx > 18);
+    if (!viewerSpring) {
+      if (dismiss) dlg.close(); else dlg.style.transform = '';
+    } else if (dismiss) {
+      closing = true;
+      viewerSpring.setTarget(dlg.getBoundingClientRect().width + 24, Math.max(instVel, 0.8) * 1000);
     } else {
-      dlg.style.transform = '';
+      viewerSpring.setTarget(0, instVel * 1000);
     }
   };
 
@@ -397,6 +594,10 @@ function openViewer(label) {
 
   dlg.showModal();
   updateSheetOpen();
+  if (viewerSpring && onPhone()) {
+    viewerSpring.snap(window.innerWidth);   // slide in from the right on a spring (no CSS keyframes)
+    viewerSpring.setTarget(0);
+  }
   return dlg;
 }
 
@@ -412,14 +613,22 @@ function confirmSheet({ title, body, confirm, danger }) {
 }
 
 let menuAnchor = null;
+let menuCleanupPtr = null;
+let openSubOrigin = null;
+let lastMenuPtr = { x: 0, y: 0 };
 function closeSubmenu() {
   const sm = $('#submenu');
   if (sm) sm.remove();
+  openSubOrigin = null;
   const m = $('#menu');
   if (m) $$('button[aria-expanded="true"]', m).forEach((b) => b.setAttribute('aria-expanded', 'false'));
 }
 function closeMenu() {
   closeSubmenu();
+  if (menuCleanupPtr) {
+    menuCleanupPtr();
+    menuCleanupPtr = null;
+  }
   const m = $('#menu'); if (!m) return;
   if (menuAnchor) menuAnchor.setAttribute('aria-expanded', 'false');
   menuAnchor = null;
@@ -440,11 +649,16 @@ function openSubmenu(triggerBtn, parentMenu, spec) {
   sub.setAttribute('role', 'menu');
 
   const items = cfg.items || [];
-  const rowsHtml = items.map((it, i) => `
-    <button type="button" role="menuitemcheckbox" aria-checked="${it.checked ? 'true' : 'false'}" class="submenu-opt${it.checked ? ' is-checked' : ''}" data-sub-i="${i}" style="--depth:${it.depth || 0}">
-      <span class="sub-box${it.checked ? ' is-checked' : ''}" aria-hidden="true">${it.checked ? icon('check') : ''}</span>
-      <span class="submenu-label">${esc(it.label)}</span>
-    </button>`).join('');
+  const isPlain = !!cfg.plain;
+  const rowsHtml = items.map((it, i) => isPlain
+    ? `<button type="button" role="menuitem" class="submenu-opt submenu-plain" data-sub-i="${i}" style="--depth:${it.depth || 0}">
+        ${it.icon ? icon(it.icon) : ''}
+        <span class="submenu-label">${esc(it.label)}</span>
+      </button>`
+    : `<button type="button" role="menuitemcheckbox" aria-checked="${it.checked ? 'true' : 'false'}" class="submenu-opt${it.checked ? ' is-checked' : ''}" data-sub-i="${i}" style="--depth:${it.depth || 0}">
+        <span class="sub-box${it.checked ? ' is-checked' : ''}" aria-hidden="true">${it.checked ? icon('check') : ''}</span>
+        <span class="submenu-label">${esc(it.label)}</span>
+      </button>`).join('');
   const footerHtml = cfg.footer
     ? `<div class="submenu-sep"></div><button type="button" role="menuitem" class="submenu-footer" data-sub-footer>${icon(cfg.footer.icon || 'plus')}<span>${esc(cfg.footer.label)}</span></button>`
     : '';
@@ -473,6 +687,10 @@ function openSubmenu(triggerBtn, parentMenu, spec) {
     sub.style.top = Math.max(8, Math.min(mRect.top, window.innerHeight - nextRect.height - 8)) + 'px';
   }
 
+  openSubOrigin = {
+    x: lastMenuPtr.x || (bRect.left + bRect.width * 0.5),
+    y: lastMenuPtr.y || (bRect.top + bRect.height * 0.5),
+  };
   triggerBtn.setAttribute('aria-expanded', 'true');
   sub.addEventListener('click', (e) => {
     const back = e.target.closest('.submenu-back');
@@ -509,9 +727,10 @@ function openMenu(anchor, items) {
   const menu = document.createElement('div');
   menu.id = 'menu'; menu.className = 'menu'; menu.setAttribute('role', 'menu');
   menu.innerHTML = items.map((it, i) => {
+    const kbd = it.shortcut ? `<kbd class="kbd-hint">${esc(fmtKey(it.shortcut))}</kbd>` : '';
     const arrow = it.submenu ? `<span class="menu-arrow">${icon('chevRight')}</span>` : '';
     const subAttr = it.submenu ? ' aria-haspopup="menu" aria-expanded="false"' : '';
-    return `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? 'danger' : ''}"${subAttr}>${icon(it.icon)}<span>${esc(it.label)}</span>${arrow}</button>`;
+    return `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? 'danger' : ''}"${subAttr}>${icon(it.icon)}<span>${esc(it.label)}</span>${kbd}${arrow}</button>`;
   }).join('');
   const bar = anchor.closest('.bar');
   if (bar) {
@@ -532,13 +751,18 @@ function openMenu(anchor, items) {
   }
   anchor.setAttribute('aria-expanded', 'true');
   const btns = [...menu.querySelectorAll('button')]; btns[0].focus();
+  const gest = window.Gestures || (typeof Gestures !== 'undefined' ? Gestures : null);
   let hoverTimer = null;
-  menu.addEventListener('pointerover', (e) => {
-    if (e.pointerType === 'touch') return;
-    const b = e.target.closest('[data-i]');
-    if (!b) return;
+  const onDocPtrMove = (e) => {
+    lastMenuPtr = { x: e.clientX, y: e.clientY };
+  };
+  document.addEventListener('pointermove', onDocPtrMove, { passive: true });
+  menuCleanupPtr = () => {
     clearTimeout(hoverTimer);
-    const item = items[+b.dataset.i];
+    document.removeEventListener('pointermove', onDocPtrMove);
+  };
+
+  function handleMenuHover(b, item, pt) {
     if (item && item.submenu) {
       hoverTimer = setTimeout(() => {
         if ($('#menu') === menu) openSubmenu(b, menu, item.submenu);
@@ -546,6 +770,30 @@ function openMenu(anchor, items) {
     } else {
       hoverTimer = setTimeout(() => closeSubmenu(), 120);
     }
+    void pt;
+  }
+
+  menu.addEventListener('pointerover', (e) => {
+    if (e.pointerType === 'touch') return;
+    const b = e.target.closest('[data-i]');
+    if (!b) return;
+    clearTimeout(hoverTimer);
+    const item = items[+b.dataset.i];
+    const activeSub = $('#submenu');
+    const pt = { x: e.clientX, y: e.clientY };
+    if (activeSub && gest && gest.pointInSafeTriangle && openSubOrigin && gest.pointInSafeTriangle(pt, openSubOrigin, activeSub.getBoundingClientRect(), 10)) {
+      hoverTimer = setTimeout(() => {
+        const subNow = $('#submenu');
+        if ($('#menu') !== menu) return;
+        if (subNow && lastMenuPtr && lastMenuPtr.x >= subNow.getBoundingClientRect().left - 10 && lastMenuPtr.x <= subNow.getBoundingClientRect().right + 10) {
+          return;
+        }
+        if (item && item.submenu) openSubmenu(b, menu, item.submenu);
+        else closeSubmenu();
+      }, 280);
+      return;
+    }
+    handleMenuHover(b, item, pt);
   });
   menu.addEventListener('click', (e) => {
     const b = e.target.closest('[data-i]');
@@ -649,7 +897,7 @@ function mountShell() {
         <button class="icon-btn" id="btn-limits" type="button" aria-label="Usage limits">${icon('gauge')}</button>
         <button class="icon-btn" id="btn-side-more" type="button" aria-label="More" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
         <button class="icon-btn" id="btn-new" type="button" aria-label="New chat">${icon('plus')}</button>
-        <button class="icon-btn side-hide-btn" id="btn-side-hide" type="button" aria-label="Collapse sidebar" title="Collapse sidebar (Ctrl+B)">${icon('sidebar')}</button>
+        <button class="icon-btn side-hide-btn" id="btn-side-hide" type="button" aria-label="Collapse sidebar" title="Collapse sidebar (${esc(fmtKey('Mod+B'))})" aria-keyshortcuts="${IS_MAC ? 'Meta+B' : 'Control+B'}">${icon('sidebar')}</button>
       </header>
       <div class="search">${icon('search')}<label class="sr" for="q">Search chats</label><input id="q" type="search" placeholder="Search chats" autocomplete="off" enterkeyhint="search"></div>
       <div class="offline-banner" id="offline-banner"${navigator.onLine === false ? '' : ' hidden'}>Offline — showing saved chats</div>
@@ -774,18 +1022,29 @@ function isEnterToSend() {
   return !!(window.matchMedia && window.matchMedia('(pointer: fine)').matches);
 }
 
+/* Shown under the message box, in this platform's key names (⌘↵ on Mac, Ctrl+Enter elsewhere). */
+function composerHintText(enterToSend) {
+  if (!IS_MAC) return enterToSend ? 'Enter to send, Shift+Enter for new line' : 'Ctrl+Enter to send';
+  return enterToSend
+    ? `${fmtKey('Enter')} to send, ${fmtKey('Shift+Enter')} for new line`
+    : `${fmtKey('Mod+Enter')} to send`;
+}
 function updateComposerEnterHint() {
   const enter = isEnterToSend();
   const inp = $('#input');
   if (inp) inp.setAttribute('enterkeyhint', enter ? 'send' : 'enter');
   const hint = $('#composer-hint');
-  if (hint) hint.textContent = enter ? 'Enter to send, Shift+Enter for new line' : 'Ctrl+Enter to send';
+  if (hint) hint.textContent = composerHintText(enter);
 }
 
 function sideMenuItems() {
   const hasPush = LS.get('ag_push') === '1';
   const enterOn = isEnterToSend();
-  const items = [
+  const items = [];
+  if (!state.info || state.info.allow_open_folder !== false) {
+    items.push({ icon: 'folderPlus', label: 'Open folder…', run: openFolderFromSidebar });
+  }
+  items.push(
     { icon: 'qr', label: 'Pair a device', run: openPair },
     { icon: 'phone', label: 'Devices', run: openDevices },
     { icon: 'lock', label: 'App lock', run: openAppLock },
@@ -798,7 +1057,7 @@ function sideMenuItems() {
         toast(`Enter to send ${enterOn ? 'off' : 'on'}`);
       },
     },
-  ];
+  );
   if (hasPush) {
     items.push({ icon: 'bell', label: 'Turn off notifications', run: disablePush });
     items.push({ icon: 'bell', label: 'Send a test notification', run: sendTestPush });
@@ -808,6 +1067,11 @@ function sideMenuItems() {
   if (state.info && state.info.file_viewer !== false && state.info.projects && state.info.projects.length) {
     items.push({ icon: 'folder', label: 'Files', run: openProjectFilesPicker });
   }
+  items.push({ icon: 'search', label: 'Command menu…', shortcut: 'Mod+K', run: () => openCommandMenu() });
+  if (!state.info || state.info.terminals !== false) {
+    items.push({ icon: 'term', label: 'Terminals', shortcut: 'Mod+Shift+T', run: () => openTerminals() });
+  }
+  items.push({ icon: 'network', label: 'Subagents map', shortcut: 'Mod+Shift+M', run: () => openSubagentsMap() });
   if (state.info && state.info.has_schedules) {
     items.push({ icon: 'clock', label: 'Schedules', run: openSchedules });
   }
@@ -817,12 +1081,31 @@ function sideMenuItems() {
   return items;
 }
 
+function openFolderFromSidebar() {
+  const startPath = (cur && cur.chat && cur.chat.project_path) || '';
+  openFolderPicker({
+    initialPath: startPath,
+    onSelect: (res) => {
+      toast(`Opened ${res.project}`);
+      openNewChat({ project: res.project });
+    },
+  });
+}
+
 function openProjectFilesPicker() {
   const projs = (state.info && state.info.projects) || [];
-  if (!projs.length) return toast('No projects configured');
-  if (projs.length === 1) return openFiles('', projs[0]);
-  const rows = projs.map((p) => `<button type="button" class="file-row proj-pick-row" data-project="${esc(p)}">${icon('folder')}<div class="file-row-info"><span class="file-row-name">${esc(p)}</span></div>${icon('chev')}</button>`).join('');
-  const dlg = openSheet(`<h2>Project files</h2><p class="lede">Choose a project to browse.</p><div class="files-list">${rows}</div><div class="actions"><button type="button" class="btn secondary" data-close>Cancel</button></div>`, 'Project files');
+  const paths = (state.info && state.info.project_paths) || {};
+  const canOpen = !state.info || state.info.allow_open_folder !== false;
+  if (!projs.length && !canOpen) return toast('No projects configured');
+  if (projs.length === 1 && !canOpen) return openFiles('', projs[0]);
+  const rows = projs.map((p) => {
+    const sub = paths[p] ? `<span class="file-row-meta">${esc(paths[p])}</span>` : '';
+    return `<button type="button" class="file-row proj-pick-row" data-project="${esc(p)}">${icon('folder')}<div class="file-row-info"><span class="file-row-name">${esc(p)}</span>${sub}</div>${icon('chev')}</button>`;
+  }).join('');
+  const openBtnHtml = canOpen
+    ? `<button type="button" class="btn secondary" id="btn-files-open-folder">${icon('folderPlus')} Open another folder…</button>`
+    : '';
+  const dlg = openSheet(`<h2>Project files</h2><p class="lede">Choose a project to browse.</p><div class="files-list">${rows || '<div class="files-empty">No projects yet</div>'}</div><div class="actions">${openBtnHtml}<button type="button" class="btn secondary" data-close>Cancel</button></div>`, 'Project files');
   $$('.proj-pick-row', dlg).forEach((b) => {
     b.onclick = () => {
       const p = b.dataset.project;
@@ -830,6 +1113,15 @@ function openProjectFilesPicker() {
       openFiles('', p);
     };
   });
+  const openAnother = $('#btn-files-open-folder', dlg);
+  if (openAnother) {
+    openAnother.onclick = () => {
+      dlg.close();
+      openFolderPicker({
+        onSelect: (res) => openFiles('', res.project),
+      });
+    };
+  }
   $('[data-close]', dlg).onclick = () => dlg.close();
 }
 
@@ -975,13 +1267,16 @@ async function openDevices() {
           <label for="d-name">Device name</label>
           <input id="d-name" type="text" maxlength="40" placeholder="My phone" required>
           <div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button><button class="btn" type="submit" id="d-go">Create code</button></div></form>`, 'Add a device');
+        const createKey = newIdemKey();
         $('#f-dev', nameDlg).onsubmit = async (e) => {
           e.preventDefault();
           const name = $('#d-name', nameDlg).value.trim();
           if (!name) return;
-          const go = $('#d-go', nameDlg); go.setAttribute('aria-busy', 'true');
+          const go = $('#d-go', nameDlg);
+          if (go.disabled) return;
+          setBusy(go, true);
           try {
-            const res = await getJSON('/devices', { method: 'POST', body: JSON.stringify({ name }) });
+            const res = await getJSON('/devices', { method: 'POST', body: JSON.stringify({ name }), ...idemHeaders(createKey) });
             nameDlg.close();
             openSheet(`
               <h2>Pair device</h2>
@@ -991,7 +1286,7 @@ async function openDevices() {
               <div class="actions"><button class="btn" type="button" data-close>Done</button></div>
             `, 'Pair device');
           } catch (err) {
-            go.removeAttribute('aria-busy');
+            setBusy(go, false);
             handleErr(err);
           }
         };
@@ -1601,9 +1896,15 @@ function renderList() {
   const hasFolders = state.folders && Object.values(state.folders).some((fs) => Array.isArray(fs) && fs.length);
   if (!state.chats.length && !hasFolders) {
     if (!state.listLoaded) {
-      list.innerHTML = '<div class="skeleton-row"></div>'.repeat(4);
+      // Chat rows built from the real row markup with gray blocks for the text, shown only after 300 ms.
+      if (!state.listSkeletonScheduled) {
+        state.listSkeletonScheduled = true;
+        scheduleDelayedSkeleton(list, () => `<div class="is-skeleton" aria-hidden="true">${'<div class="chat-item"><span class="chat-row"><span class="t"><span class="skel-block skel-line" style="width:62%"></span><span class="skel-block skel-line skel-sub" style="width:38%"></span></span></span></div>'.repeat(5)}</div>`,
+          300, () => !state.listLoaded && !state.chats.length && !state.query);
+      }
       return;
     }
+    list.removeAttribute('aria-busy');
     list.innerHTML = `<div class="empty">
       ${icon('chat')}
       <p><b>No chats yet</b></p>
@@ -1665,10 +1966,11 @@ function renderList() {
   }
   for (const pg of grouped.projects) {
     const proj = pg.project;
+    const projPath = (state.info && state.info.project_paths && state.info.project_paths[proj]) || '';
     const isProjCollapsed = state.collapsedProjects.has(proj);
     html += `<div class="proj-section${isProjCollapsed ? ' is-collapsed' : ''}" data-project="${esc(proj)}">
       <div class="proj-header" data-drop-project="${esc(proj)}" data-drop-folder="">
-        <button class="proj-toggle" type="button" aria-expanded="${!isProjCollapsed}" data-toggle-project="${esc(proj)}">
+        <button class="proj-toggle" type="button" aria-expanded="${!isProjCollapsed}" data-toggle-project="${esc(proj)}"${projPath ? ` title="${esc(projPath)}"` : ''}>
           <span class="sec-chev">${icon('chev')}</span>
           <span class="sec-name">${esc(proj)}</span>
           <span class="sec-count">${pg.totalCount}</span>
@@ -1685,6 +1987,7 @@ function renderList() {
     }
     html += '</div>';
   }
+  list.removeAttribute('aria-busy');
   list.innerHTML = html;
 }
 
@@ -1711,6 +2014,8 @@ async function refreshList() {
   if (!$('.shell') || state.query) return;
   try {
     const d = await getJSON('/chats');
+    if (state.pendingMutations > 0) return;   // an optimistic edit is in flight; its own refresh follows
+    if (pendingChatDeletes.size) d.chats = d.chats.filter((c) => !pendingChatDeletes.has(c.id));   // deleted, Undo still open
     state.listLoaded = true;
     const folders = d.folders || {};
     const runningId = cur && cur.live ? cur.chat.id : null;
@@ -1792,6 +2097,8 @@ async function openNewChat(opts = {}) {
     }).join('');
     const signedOut = info.providers.find((p) => p.status && p.status.state === 'not_signed_in');
     const provNote = signedOut ? `<p class="note" id="n-prov-note">${esc(signedOut.note || `${signedOut.label} isn't signed in on the computer.`)}</p>` : '';
+    const canOpen = info.allow_open_folder !== false;
+    const projPathHint = (proj) => (info.project_paths && info.project_paths[proj]) || '';
     const formHtml = `<form id="f-new"><h2>New chat</h2>
       <label for="n-prov">Agent</label>
       <select id="n-prov">${provOptions}</select>
@@ -1799,7 +2106,11 @@ async function openNewChat(opts = {}) {
       <label for="n-model" id="lbl-model">Model</label>
       <select id="n-model">${modelOptions(first, '')}</select>
       <label for="n-proj">Project folder</label>
-      <select id="n-proj">${info.projects.map((p) => `<option${initProj === p ? ' selected' : ''}>${esc(p)}</option>`).join('')}</select>
+      <div class="proj-select-row">
+        <select id="n-proj">${info.projects.map((p) => `<option${initProj === p ? ' selected' : ''}>${esc(p)}</option>`).join('')}</select>
+        ${canOpen ? '<button class="btn secondary proj-browse-btn" type="button" id="btn-browse-proj">Browse…</button>' : ''}
+      </div>
+      <div class="proj-path-hint" id="n-proj-path">${esc(projPathHint(initProj))}</div>
       <div id="n-folder-wrap">
         <label for="n-folder">Subfolder</label>
         <select id="n-folder"></select>
@@ -1829,8 +2140,39 @@ async function openNewChat(opts = {}) {
         return `<option value="${esc(f.path)}"${f.path === selectedFolder ? ' selected' : ''}>${pad}${esc(f.name)}</option>`;
       }).join('');
     };
+    const syncProjPath = (proj) => {
+      const el = $('#n-proj-path', dlg);
+      if (el) el.textContent = projPathHint(proj);
+    };
     syncNewChatFolders(initProj, initFolder);
-    $('#n-proj', dlg).onchange = () => syncNewChatFolders($('#n-proj', dlg).value, '');
+    syncProjPath(initProj);
+    $('#n-proj', dlg).onchange = () => {
+      const p = $('#n-proj', dlg).value;
+      syncProjPath(p);
+      syncNewChatFolders(p, '');
+    };
+    const browseBtn = $('#btn-browse-proj', dlg);
+    if (browseBtn) {
+      browseBtn.onclick = () => {
+        const curProj = $('#n-proj', dlg).value;
+        openFolderPicker({
+          initialPath: projPathHint(curProj),
+          onSelect: (res) => {
+            if (Array.isArray(res.projects)) info.projects = res.projects;
+            if (res.project_paths) info.project_paths = res.project_paths;
+            state.info = info;
+            const projSel = $('#n-proj', dlg);
+            if (projSel) {
+              projSel.innerHTML = info.projects.map((p) => `<option${res.project === p ? ' selected' : ''}>${esc(p)}</option>`).join('');
+              projSel.value = res.project;
+            }
+            syncProjPath(res.project);
+            syncNewChatFolders(res.project, '');
+            toast(`Project scope: ${res.project}`);
+          },
+        });
+      };
+    }
     $('[data-close]', dlg).onclick = () => dlg.close();
     $('#n-prov', dlg).onchange = () => {
       const val = $('#n-prov', dlg).value;
@@ -1846,9 +2188,12 @@ async function openNewChat(opts = {}) {
       dlg.close();
       openContinueDesk(info, proj, mode);
     };
+    const createKey = newIdemKey();
     $('#f-new', dlg).onsubmit = async (e) => {
       e.preventDefault();
-      const go = $('#n-go', dlg); go.setAttribute('aria-busy', 'true');
+      const go = $('#n-go', dlg);
+      if (go.disabled) return;
+      setBusy(go, true);
       const prov = $('#n-prov', dlg).value;
       const project = $('#n-proj', dlg).value;
       const mode = $('#n-mode', dlg).value;
@@ -1860,7 +2205,7 @@ async function openNewChat(opts = {}) {
           project,
           mode,
           folder,
-        });
+        }, idemHeaders(createKey));
         if (folder) {
           state.collapsedProjects.delete(project);
           saveCollapsedSet('ag_collapsed_projects', state.collapsedProjects);
@@ -1870,7 +2215,7 @@ async function openNewChat(opts = {}) {
         dlg.close();
         location.hash = '#/c/' + chat.id;
         refreshList();
-      } catch (err) { go.removeAttribute('aria-busy'); handleErr(err); }
+      } catch (err) { setBusy(go, false); handleErr(err); }
     };
   };
   if (info) {
@@ -1894,10 +2239,16 @@ async function openNewChat(opts = {}) {
 }
 
 async function openContinueDesk(info, initialProj, initialMode) {
+  const canOpen = info.allow_open_folder !== false;
+  const projPathHint = (proj) => (info.project_paths && info.project_paths[proj]) || '';
   const dlg = openSheet(`
     <h2>Continue a desktop session</h2>
     <label for="cd-proj">Project folder</label>
-    <select id="cd-proj">${info.projects.map((p) => `<option${p === initialProj ? ' selected' : ''}>${esc(p)}</option>`).join('')}</select>
+    <div class="proj-select-row">
+      <select id="cd-proj">${info.projects.map((p) => `<option${p === initialProj ? ' selected' : ''}>${esc(p)}</option>`).join('')}</select>
+      ${canOpen ? '<button class="btn secondary proj-browse-btn" type="button" id="btn-cd-browse">Browse…</button>' : ''}
+    </div>
+    <div class="proj-path-hint" id="cd-proj-path">${esc(projPathHint(initialProj))}</div>
     <label for="cd-mode">Permissions</label>
     <select id="cd-mode">${info.modes.map((m) => `<option value="${esc(m.id)}"${m.id === initialMode ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select>
     <label>Recent sessions</label>
@@ -1907,7 +2258,26 @@ async function openContinueDesk(info, initialProj, initialMode) {
   $('[data-close]', dlg).onclick = () => dlg.close();
 
   const projSel = $('#cd-proj', dlg);
+  const pathEl = $('#cd-proj-path', dlg);
   const listEl = $('#cd-list', dlg);
+
+  const browseBtn = $('#btn-cd-browse', dlg);
+  if (browseBtn) {
+    browseBtn.onclick = () => {
+      openFolderPicker({
+        initialPath: projPathHint(projSel.value),
+        onSelect: (res) => {
+          if (Array.isArray(res.projects)) info.projects = res.projects;
+          if (res.project_paths) info.project_paths = res.project_paths;
+          state.info = info;
+          projSel.innerHTML = info.projects.map((p) => `<option${res.project === p ? ' selected' : ''}>${esc(p)}</option>`).join('');
+          projSel.value = res.project;
+          if (pathEl) pathEl.textContent = projPathHint(res.project);
+          loadSessions();
+        },
+      });
+    };
+  }
 
   async function loadSessions() {
     listEl.innerHTML = sheetSpinnerHtml();
@@ -1952,7 +2322,10 @@ async function openContinueDesk(info, initialProj, initialMode) {
     });
   }
 
-  projSel.onchange = loadSessions;
+  projSel.onchange = () => {
+    if (pathEl) pathEl.textContent = projPathHint(projSel.value);
+    loadSessions();
+  };
   await loadSessions();
 }
 
@@ -2077,7 +2450,7 @@ function showEmptyPane() {
   if (!state.chats.length) {
     pane.innerHTML = `
       <header class="bar empty-bar">
-        <button class="icon-btn side-expand" id="btn-side-expand" type="button" aria-label="Expand sidebar" title="Expand sidebar (Ctrl+B)">${icon('sidebar')}</button>
+        <button class="icon-btn side-expand" id="btn-side-expand" type="button" aria-label="Expand sidebar" title="Expand sidebar (${esc(fmtKey('Mod+B'))})" aria-keyshortcuts="${IS_MAC ? 'Meta+B' : 'Control+B'}">${icon('sidebar')}</button>
       </header>
       <div class="empty empty-hero">
         <div class="empty-badge">
@@ -2091,7 +2464,7 @@ function showEmptyPane() {
   } else {
     pane.innerHTML = `
       <header class="bar empty-bar">
-        <button class="icon-btn side-expand" id="btn-side-expand" type="button" aria-label="Expand sidebar" title="Expand sidebar (Ctrl+B)">${icon('sidebar')}</button>
+        <button class="icon-btn side-expand" id="btn-side-expand" type="button" aria-label="Expand sidebar" title="Expand sidebar (${esc(fmtKey('Mod+B'))})" aria-keyshortcuts="${IS_MAC ? 'Meta+B' : 'Control+B'}">${icon('sidebar')}</button>
       </header>
       <div class="empty">
         ${icon('chat')}
@@ -2102,18 +2475,22 @@ function showEmptyPane() {
   const shell = $('.shell'); if (shell) shell.dataset.running = 'false';
 }
 
-function showLoadingPane() {
+function showLoadingPane(id) {
   const pane = $('#pane'); if (!pane) return;
-  pane.innerHTML = `
-    <header class="bar">
-      <button class="icon-btn side-expand" id="btn-side-expand" type="button" aria-label="Expand sidebar" title="Expand sidebar (Ctrl+B)">${icon('sidebar')}</button>
-      <a class="icon-btn back" href="#/" aria-label="Back to chats">${icon('back')}</a>
-      <div class="titles"><h2>Loading…</h2></div>
-    </header>
-    <div class="empty">
-      <span class="spin" style="width: 24px; height: 24px;"></span>
-      <p class="empty-sub">Loading chat…</p>
-    </div>`;
+  const known = (state.chats || []).find((c) => c.id === id) || null;
+  pane.innerHTML = paneHTML(known || {}, true);
+  const title = $('#title');
+  if (known && known.mode) {
+    updateHeader(known);
+  } else if (known) {
+    title.textContent = known.title;
+    $('#sub').textContent = `${providerLabel(known.provider)} · ${known.project}`;
+  } else {
+    title.innerHTML = '<span class="skel-block skel-line" style="width:12rem"></span>';
+    $('#sub').innerHTML = '<span class="skel-block skel-line skel-sub" style="width:8rem"></span>';
+  }
+  // Fast loads never flash gray blocks: the shapes only appear if the chat takes longer than 300 ms.
+  scheduleDelayedSkeleton($('#thread'), threadSkeletonHTML, 300);
   const shell = $('.shell'); if (shell) shell.dataset.running = 'false';
 }
 
@@ -2121,6 +2498,7 @@ function teardownChat() {
   closeMenu();
   const input = $('#input');
   if (input && cur && cur.chat) state.drafts[cur.chat.id] = input.value;
+  if (cur && cur.chat && !pendingChatDeletes.has(cur.chat.id)) rememberChat(cur.chat);
   if (cur) cur.destroy();
   cur = null;
 }
@@ -2157,6 +2535,7 @@ function createChatView(chat, els) {
       if (msgs.length <= 40) {
         this.els.thread.innerHTML = topNote + msgs.map(msgHTML).join('') + '<div class="live-slot"></div>';
         this.renderLive();
+        updateSubagentsBadge(this);
         return;
       }
 
@@ -2164,6 +2543,7 @@ function createChatView(chat, els) {
       const last40 = msgs.slice(-40);
       this.els.thread.innerHTML = last40.map(msgHTML).join('') + '<div class="live-slot"></div>';
       this.renderLive();
+      updateSubagentsBadge(this);
 
       // Chunked prepending of older messages (40 at a time)
       let nextEnd = msgs.length - 40;
@@ -2284,14 +2664,25 @@ function createChatView(chat, els) {
         }
       }
 
-      // One spinner for the whole live reply, always last
+      // One spinner for the whole live reply, always last. While the agent only waits on background tasks it
+      // started, it says so, and the composer stays usable: a message goes to that same agent.
       let spin = container.querySelector(':scope > .live-working');
       if (!spin) {
         spin = document.createElement('div');
         spin.className = 'status live-working';
         spin.innerHTML = '<span class="spin" aria-hidden="true"></span>';
       }
+      const waitHtml = this.live.waiting ? backgroundWaitHTML(this.live.tasks) : '';
+      if (spin.dataset.wait !== waitHtml) {
+        spin.dataset.wait = waitHtml;
+        spin.classList.toggle('waiting', !!waitHtml);
+        spin.innerHTML = '<span class="spin" aria-hidden="true"></span>' + waitHtml;
+      }
       container.appendChild(spin);
+      updateSubagentsBadge(this);
+      if (state.subagentsViewer && state.subagentsViewer.chatId === this.chat.id) {
+        state.subagentsViewer.refresh();
+      }
     },
 
     scheduleRender() {
@@ -2329,13 +2720,14 @@ function createChatView(chat, els) {
     finishLiveInPlace() {
       clearTimeout(this._pendingMdTimer);
       this._pendingMdTimer = null;
+      const wasLive = !!this.live;
       this.live = null;
       this.setRunning(false);
       if (this === cur) updateHeader();
       const slot = this.els.thread && this.els.thread.querySelector('.live-slot');
       const msgs = (this.chat && this.chat.messages) || [];
       const last = msgs[msgs.length - 1];
-      if (slot && last && last.role === 'assistant') {
+      if (wasLive && slot && last && last.role === 'assistant') {
         const prevTop = this.els.msgs ? this.els.msgs.scrollTop : 0;
         const temp = document.createElement('div');
         temp.innerHTML = msgHTML(last) + '<div class="live-slot"></div>';
@@ -2350,6 +2742,10 @@ function createChatView(chat, els) {
         this.renderThread();
       }
       this.scrollToEnd(false);
+      updateSubagentsBadge(this);
+      if (state.subagentsViewer && state.subagentsViewer.chatId === this.chat.id) {
+        state.subagentsViewer.refresh();
+      }
       maybeReloadForSwUpdate();
     },
 
@@ -2390,6 +2786,14 @@ function createChatView(chat, els) {
               continue;
             }
             if (ev.type === 'ping') continue;
+            if (ev.type === 'background') {
+              const waiting = !!ev.waiting && Array.isArray(ev.tasks) && ev.tasks.length > 0;
+              this.live.tasks = ev.tasks || [];
+              if (waiting !== !!this.live.waiting) {
+                this.live.waiting = waiting;
+                this.setRunning(!waiting);
+              }
+            }
             this.live.events.push(ev);
             this.scheduleRender();
           }
@@ -2401,26 +2805,35 @@ function createChatView(chat, els) {
         return;
       }
       if (gen !== this.gen) return;
+      let fresh = null;
       try {
-        this.chat = await getJSON('/chats/' + this.chat.id);
+        fresh = await getJSON('/chats/' + this.chat.id);
       } catch {}
+      if (gen !== this.gen) return;  // a recover(), Stop or follow-up message took over meanwhile
+      if (fresh) this.chat = fresh;
       this.finishLiveInPlace();
       if (this.els.sr) this.els.sr.textContent = 'Reply finished';
       refreshList();
     },
 
     async recover() {
+      const gen = this.gen;
       try {
         const fresh = await getJSON('/chats/' + this.chat.id);
+        if (gen !== this.gen) return;  // the reply already finished or reattached meanwhile
         this._recoverDelay = 3000;
         this.setReconnecting(false);
         this.chat = fresh;
         if (fresh.running) {
           this.attach();
         } else {
-          this.finishLiveInPlace();
+          this.gen++;
+          if (this.ctrl) { this.ctrl.abort(); this.ctrl = null; }
+          if (this.live) this.finishLiveInPlace();
+          else this.renderThread();
         }
       } catch (e) {
+        if (gen !== this.gen) return;
         if (e instanceof AuthError) {
           this.setReconnecting(false);
           handleErr(e);
@@ -2439,6 +2852,21 @@ function createChatView(chat, els) {
       } catch (e) {
         toast(e.message);
       }
+      // Safety net: if the stream never closes (a dropped connection the browser did not notice), ask the
+      // server directly and end the reply here once it says the chat is no longer running.
+      const gen = this.gen;
+      setTimeout(async () => {
+        if (gen !== this.gen || !this.live) return;
+        try {
+          const fresh = await getJSON('/chats/' + this.chat.id);
+          if (gen !== this.gen || !this.live || fresh.running) return;
+          this.gen++;
+          if (this.ctrl) { this.ctrl.abort(); this.ctrl = null; }
+          this.chat = fresh;
+          this.finishLiveInPlace();
+          refreshList();
+        } catch {}
+      }, 10000);
     },
 
     destroy() {
@@ -2469,6 +2897,77 @@ function createChatView(chat, els) {
 
 let openChatGen = 0;
 
+/* Stale-while-revalidate for chats: a chat opened earlier in this session shows at once from memory, then the
+   fresh copy is fetched in the background and swapped in only if something changed. The same check runs when the
+   window regains focus or the network comes back. */
+const CHAT_CACHE_MAX = 20;
+function rememberChat(chat) {
+  if (!chat || !chat.id) return;
+  state.chatCache.delete(chat.id);
+  state.chatCache.set(chat.id, chat);
+  while (state.chatCache.size > CHAT_CACHE_MAX) state.chatCache.delete(state.chatCache.keys().next().value);
+}
+function chatChanged(a, b) {
+  return a.updated !== b.updated
+    || (a.messages || []).length !== (b.messages || []).length
+    || !!a.running !== !!b.running
+    || a.title !== b.title || a.model !== b.model || a.folder !== b.folder || !!a.pinned !== !!b.pinned;
+}
+function loadQuickCommands(project) {
+  if (state.quick[project] !== undefined) return;
+  state.quick[project] = [];
+  getJSON('/projects/' + encodeURIComponent(project) + '/commands')
+    .then((cmds) => { state.quick[project] = cmds; })
+    .catch(() => { delete state.quick[project]; });
+}
+function mountChat(chat, approvalReq, attachIfRunning = true) {
+  buildPane(chat);
+  cur = createChatView(chat, { msgs: $('#msgs'), thread: $('#thread'), jump: $('#jump'), send: $('#send'), sr: $('#sr') });
+  cur.pending = [];       // attachments waiting to be sent
+  cur.uploading = 0;
+  state.openTools = new Set();
+  state.expandedApprovals = new Set();
+  cur.renderThread();
+  if (approvalReq) {
+    scrollToApproval(approvalReq);
+  } else {
+    cur.scrollToEnd(true);
+    requestAnimationFrame(() => {
+      if (cur) cur.scrollToEnd(true);
+    });
+  }
+  renderList();
+  if (attachIfRunning && chat.running) cur.attach();
+}
+async function revalidateChat(view = cur) {
+  if (!view || view.live || view.sending) return;
+  let fresh;
+  try { fresh = await getJSON('/chats/' + view.chat.id); }
+  catch (e) { if (e instanceof AuthError) handleErr(e); return; }
+  if (view !== cur || view.live || view.sending) return;
+  rememberChat(fresh);
+  if (chatChanged(view.chat, fresh)) {
+    const atEnd = view.stick;
+    const prevTop = view.els.msgs ? view.els.msgs.scrollTop : 0;
+    view.chat = fresh;
+    updateHeader();
+    view.renderThread();
+    if (atEnd) view.scrollToEnd(true);
+    else if (view.els.msgs) view.els.msgs.scrollTop = prevTop;
+  }
+  if (fresh.running) view.attach();
+}
+let lastRevalidate = 0;
+function revalidateVisible() {
+  const now = Date.now();
+  if (now - lastRevalidate < 1500) return;   // focus and visibilitychange often fire together
+  lastRevalidate = now;
+  refreshList();
+  if (!cur) return;
+  if (cur.live || (cur.chat && cur.chat.running)) cur.recover();
+  else revalidateChat();
+}
+
 async function openChat(id, approvalReq) {
   if (cur && cur.chat.id === id && $('#thread')) {
     if (approvalReq) scrollToApproval(approvalReq);
@@ -2476,8 +2975,22 @@ async function openChat(id, approvalReq) {
   }
   const gen = ++openChatGen;
   teardownChat();
+  const cached = state.chatCache.get(id);
+  if (cached) {
+    state.loadingChatId = null;
+    try {
+      mountChat(cached, approvalReq, false);
+    } catch (e) {
+      teardownChat();
+      showEmptyPane();
+      renderList();
+      return handleErr(e);
+    }
+    loadQuickCommands(cached.project);
+    return revalidateChat(cur);
+  }
   state.loadingChatId = id;
-  showLoadingPane();
+  showLoadingPane(id);
   renderList();
   let chat;
   try { chat = await getJSON('/chats/' + id); }
@@ -2490,29 +3003,10 @@ async function openChat(id, approvalReq) {
   if (gen !== openChatGen) return;
   state.loadingChatId = null;
   if (location.hash.split('?')[0] !== '#/c/' + id) return;                        // the user moved on while we loaded
-  if (state.quick[chat.project] === undefined) {
-    try { state.quick[chat.project] = await getJSON('/projects/' + encodeURIComponent(chat.project) + '/commands'); }
-    catch { state.quick[chat.project] = []; }
-    if (gen !== openChatGen) return;
-  }
+  rememberChat(chat);
+  loadQuickCommands(chat.project);
   try {
-    buildPane(chat);
-    cur = createChatView(chat, { msgs: $('#msgs'), thread: $('#thread'), jump: $('#jump'), send: $('#send'), sr: $('#sr') });
-    cur.pending = [];       // attachments waiting to be sent
-    cur.uploading = 0;
-    state.openTools = new Set();
-    state.expandedApprovals = new Set();
-    cur.renderThread();
-    if (approvalReq) {
-      scrollToApproval(approvalReq);
-    } else {
-      cur.scrollToEnd(true);
-      requestAnimationFrame(() => {
-        if (cur) cur.scrollToEnd(true);
-      });
-    }
-    renderList();
-    if (chat.running) cur.attach();
+    mountChat(chat, approvalReq);
   } catch (e) {
     teardownChat();
     showEmptyPane();
@@ -2534,41 +3028,9 @@ function scrollToApproval(reqId) {
 }
 
 function buildPane(chat) {
-  const disabledAgents = (state.info && state.info.disabled_agents) || [];
-  const isDisabled = disabledAgents.includes(chat.provider);
-  const enterToSend = isEnterToSend();
-  const hintText = enterToSend ? 'Enter to send, Shift+Enter for new line' : 'Ctrl+Enter to send';
-  const composerHtml = isDisabled
-    ? `<div class="composer-in"><p class="disabled-msg">${esc(providerLabel(chat.provider))} is turned off in config.json</p></div>`
-    : `<div class="composer-in">
-      <div id="attachments" class="attachments-row" hidden></div>
-      <div class="meta-row"><button class="chip" id="btn-model" type="button" aria-label="Change model"><span id="model-label"></span>${icon('chev')}</button></div>
-      <div class="row">
-        <input type="file" id="file-input" multiple accept=".png,.jpg,.jpeg,.gif,.webp,.heic,.pdf,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py" hidden>
-        <button class="icon-btn clip-btn" id="btn-clip" type="button" aria-label="Attach files">${icon('clip')}</button>
-        <div class="field"><label class="sr" for="input">Message</label>
-          <textarea id="input" rows="1" placeholder="Message" enterkeyhint="${enterToSend ? 'send' : 'enter'}"></textarea></div>
-        <button class="send" id="send" type="submit" aria-label="Send">${icon('up')}</button>
-      </div>
-      <div class="composer-hint" id="composer-hint">${hintText}</div>
-    </div>`;
-
-  $('#pane').innerHTML = `
-    <header class="bar">
-      <button class="icon-btn side-expand" id="btn-side-expand" type="button" aria-label="Expand sidebar" title="Expand sidebar (Ctrl+B)">${icon('sidebar')}</button>
-      <a class="icon-btn back" href="#/" aria-label="Back to chats">${icon('back')}</a>
-      <div class="titles"><h2 id="title"></h2><span class="sub" id="sub"></span><span class="reconnect-chip" id="reconnect-chip" hidden>Reconnecting…</span></div>
-      <button class="icon-btn" id="btn-more" type="button" aria-label="More actions" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
-    </header>
-    <div class="msgs-wrap">
-      <div class="msgs" id="msgs" role="log" aria-label="Conversation">
-        <div class="thread" id="thread"></div>
-      </div>
-      <button class="icon-btn jump" id="jump" type="button" aria-label="Scroll to latest message" hidden>${icon('down')}</button>
-    </div>
-    <div class="sr" id="sr" role="status"></div>
-    <form class="composer" id="composer" autocomplete="off">${composerHtml}</form>`;
+  $('#pane').innerHTML = paneHTML(chat);
   updateHeader(chat);
+  const isDisabled = ((state.info && state.info.disabled_agents) || []).includes(chat.provider);
 
   function updateSendBtn() {
     const btn = $('#send');
@@ -2617,6 +3079,78 @@ function buildPane(chat) {
     });
   }
 
+  const MIME_EXT = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/gif': 'gif',
+    'image/webp': 'webp',
+    'image/heic': 'heic',
+    'application/pdf': 'pdf',
+    'text/plain': 'txt',
+    'text/markdown': 'md',
+    'text/csv': 'csv',
+    'application/json': 'json',
+    'text/html': 'html',
+    'text/css': 'css',
+    'text/javascript': 'js',
+    'application/javascript': 'js',
+    'text/xml': 'xml',
+    'application/xml': 'xml',
+    'text/yaml': 'yaml',
+    'application/x-yaml': 'yaml',
+  };
+
+  function normalizeAttachmentFile(file, idx) {
+    const rawName = (file && file.name) ? String(file.name) : '';
+    if (rawName && rawName.toLowerCase() !== 'blob' && /\.[A-Za-z0-9]{1,10}$/.test(rawName)) {
+      return file;
+    }
+    const mime = (file && file.type ? String(file.type) : '').split(';')[0].trim().toLowerCase();
+    const ext = MIME_EXT[mime] || '';
+    if (ext && typeof File === 'function') {
+      const nextName = `pasted-${Date.now()}${idx ? '-' + idx : ''}.${ext}`;
+      return new File([file], nextName, { type: file.type });
+    }
+    return file;
+  }
+
+  async function attachFiles(rawFiles) {
+    if (!rawFiles || !rawFiles.length || !cur || !cur.chat) return;
+    const files = Array.from(rawFiles);
+    cur.pending = cur.pending || [];
+    if ((cur.pending.length + files.length) > 10) {
+      return toast('Maximum 10 attachments per message');
+    }
+    for (let i = 0; i < files.length; i++) {
+      const file = normalizeAttachmentFile(files[i], i);
+      const isImg = !!(file.type && file.type.startsWith('image/'));
+      const item = {
+        name: '',
+        label: file.name || 'attachment',
+        url: isImg && typeof URL !== 'undefined' && URL.createObjectURL ? URL.createObjectURL(file) : null,
+        loading: true,
+      };
+      cur.pending.push(item);
+      renderAttachments();
+      cur.uploading = (cur.uploading || 0) + 1;
+      updateSendBtn();
+      try {
+        const res = await uploadFile(cur.chat.id, file);
+        item.name = res.name;
+        item.loading = false;
+      } catch (e) {
+        if (item.url && typeof URL !== 'undefined' && URL.revokeObjectURL) URL.revokeObjectURL(item.url);
+        cur.pending = cur.pending.filter((x) => x !== item);
+        handleErr(e);
+      } finally {
+        cur.uploading = Math.max(0, (cur.uploading || 1) - 1);
+        updateSendBtn();
+        renderAttachments();
+      }
+    }
+  }
+
   const fileInput = $('#file-input');
   if ($('#btn-clip') && fileInput) {
     $('#btn-clip').onclick = () => fileInput.click();
@@ -2625,41 +3159,14 @@ function buildPane(chat) {
     fileInput.onchange = async () => {
       const files = Array.from(fileInput.files || []);
       fileInput.value = '';
-      if (!files.length) return;
-      if ((cur.pending.length + files.length) > 10) {
-        return toast('Maximum 10 attachments per message');
-      }
-      for (const file of files) {
-        const isImg = file.type.startsWith('image/');
-        const item = {
-          name: '',
-          label: file.name,
-          url: isImg ? URL.createObjectURL(file) : null,
-          loading: true,
-        };
-        cur.pending.push(item);
-        renderAttachments();
-        cur.uploading = (cur.uploading || 0) + 1;
-        updateSendBtn();
-        try {
-          const res = await uploadFile(cur.chat.id, file);
-          item.name = res.name;
-          item.loading = false;
-        } catch (e) {
-          if (item.url) URL.revokeObjectURL(item.url);
-          cur.pending = cur.pending.filter((x) => x !== item);
-          handleErr(e);
-        } finally {
-          cur.uploading = Math.max(0, (cur.uploading || 1) - 1);
-          updateSendBtn();
-          renderAttachments();
-        }
-      }
+      await attachFiles(files);
     };
   }
 
   const input = $('#input');
   if ($('#btn-model')) $('#btn-model').onclick = openModelPicker;
+  if ($('#btn-subagents')) $('#btn-subagents').onclick = () => openSubagentsMap();
+  if ($('#btn-term')) $('#btn-term').onclick = () => openTerminals(chat.project);
   $('#btn-more').onclick = (e) => {
     if ($('#menu')) return closeMenu();
     const items = [
@@ -2671,6 +3178,11 @@ function buildPane(chat) {
     ];
     if (state.info && state.info.file_viewer) {
       items.push({ icon: 'folder', label: 'Files', run: openFiles });
+    }
+    items.push({ icon: 'search', label: 'Command menu…', shortcut: 'Mod+K', run: () => openCommandMenu() });
+    items.push({ icon: 'network', label: 'Subagents map', shortcut: 'Mod+Shift+M', run: () => openSubagentsMap() });
+    if (!state.info || state.info.terminals !== false) {
+      items.push({ icon: 'term', label: 'Terminal', shortcut: 'Mod+Shift+T', run: () => openTerminals(chat.project) });
     }
     if (chat.provider === 'claude' && chat.session_id) {
       items.push({ icon: 'term', label: 'Continue on the computer', run: openContinueDeskCmd });
@@ -2686,9 +3198,9 @@ function buildPane(chat) {
     openMenu(e.currentTarget, items);
   };
 
+  const field = $('.field');
   if (input) {
     input.value = state.drafts[chat.id] || '';
-    const field = $('.field');
     if (field) field.addEventListener('click', (e) => { if (e.target === e.currentTarget) input.focus(); });
     input.addEventListener('input', autosize);
     input.addEventListener('focus', () => {
@@ -2697,25 +3209,125 @@ function buildPane(chat) {
     });
     input.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter' || e.isComposing) return;
-      const send = enterToSend ? !e.shiftKey : (e.ctrlKey || e.metaKey);
-      if (send) { e.preventDefault(); if (cur && !cur.live) sendMessage(cur); }
+      const send = isEnterToSend() ? !e.shiftKey : (e.ctrlKey || e.metaKey);
+      if (send) { e.preventDefault(); if (cur && (!cur.live || cur.live.waiting)) sendMessage(cur); }
+    });
+    input.addEventListener('paste', (e) => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const pastedFiles = [];
+      if (cd.items) {
+        for (const item of Array.from(cd.items)) {
+          if (item && item.kind === 'file') {
+            const f = item.getAsFile && item.getAsFile();
+            if (f) pastedFiles.push(f);
+          }
+        }
+      }
+      if (!pastedFiles.length && cd.files && cd.files.length) {
+        pastedFiles.push(...Array.from(cd.files));
+      }
+      if (!pastedFiles.length) return;
+      const plain = (typeof cd.getData === 'function' && cd.getData('text/plain')) || '';
+      if (plain.trim().length === 0 || pastedFiles.some((f) => f.name && f.name === plain.trim())) {
+        e.preventDefault();
+      }
+      attachFiles(pastedFiles);
     });
     autosize();
   }
-  $('#composer').onsubmit = (e) => {
-    e.preventDefault();
-    if (isDisabled) return;
-    if (cur && cur.live) cur.stop();
-    else sendMessage(cur);
-  };
+  const composerEl = $('#composer');
+  if (composerEl) {
+    if (composerEl.addEventListener) {
+      composerEl.addEventListener('dragover', (e) => {
+        const dt = e.dataTransfer;
+        if (dt && Array.from(dt.types || []).includes('Files')) {
+          e.preventDefault();
+          if (field && field.classList) field.classList.add('is-drag-over');
+        }
+      });
+      composerEl.addEventListener('dragleave', (e) => {
+        if (!composerEl.contains || !composerEl.contains(e.relatedTarget)) {
+          if (field && field.classList) field.classList.remove('is-drag-over');
+        }
+      });
+      composerEl.addEventListener('drop', (e) => {
+        if (field && field.classList) field.classList.remove('is-drag-over');
+        const dt = e.dataTransfer;
+        if (dt && dt.files && dt.files.length) {
+          e.preventDefault();
+          attachFiles(Array.from(dt.files));
+        }
+      });
+    }
+    composerEl.onsubmit = (e) => {
+      e.preventDefault();
+      if (isDisabled) return;
+      if (cur && cur.live && !cur.live.waiting) cur.stop();
+      else sendMessage(cur);
+    };
+  }
   autosize();
+}
+
+/* The chat pane markup, shared by the loaded chat and its loading state, so nothing moves when the chat arrives.
+   While loading, every control is present but disabled and the composer is hidden from screen readers. */
+function paneHTML(chat, loading = false) {
+  const dis = loading ? ' disabled' : '';
+  const disabledAgents = (state.info && state.info.disabled_agents) || [];
+  const isDisabled = !loading && disabledAgents.includes(chat.provider);
+  const enterToSend = isEnterToSend();
+  const hintText = composerHintText(enterToSend);
+  const composerHtml = isDisabled
+    ? `<div class="composer-in"><p class="disabled-msg">${esc(providerLabel(chat.provider))} is turned off in config.json</p></div>`
+    : `<div class="composer-in">
+      <div id="attachments" class="attachments-row" hidden></div>
+      <div class="meta-row"><button class="chip" id="btn-model" type="button" aria-label="Change model"${dis}><span id="model-label"></span>${icon('chev')}</button></div>
+      <div class="row">
+        <input type="file" id="file-input" multiple accept=".png,.jpg,.jpeg,.gif,.webp,.heic,.pdf,.txt,.md,.csv,.json,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py" hidden${dis}>
+        <button class="icon-btn clip-btn" id="btn-clip" type="button" aria-label="Attach files"${dis}>${icon('clip')}</button>
+        <div class="field"><label class="sr" for="input">Message</label>
+          <textarea id="input" rows="1" placeholder="Message" enterkeyhint="${enterToSend ? 'send' : 'enter'}"${dis}></textarea></div>
+        <button class="send" id="send" type="submit" aria-label="Send"${dis}>${icon('up')}</button>
+      </div>
+      <div class="composer-hint" id="composer-hint">${hintText}</div>
+    </div>`;
+
+  return `
+    <header class="bar">
+      <button class="icon-btn side-expand" id="btn-side-expand" type="button" aria-label="Expand sidebar" title="Expand sidebar (${esc(fmtKey('Mod+B'))})" aria-keyshortcuts="${IS_MAC ? 'Meta+B' : 'Control+B'}">${icon('sidebar')}</button>
+      <a class="icon-btn back" href="#/" aria-label="Back to chats">${icon('back')}</a>
+      <div class="titles"><h2 id="title"></h2><span class="sub" id="sub"></span><span class="reconnect-chip" id="reconnect-chip" hidden>Reconnecting…</span></div>
+      <button class="icon-btn subagents-btn" id="btn-subagents" type="button" aria-label="Subagents map" title="Subagents map (${esc(fmtKey('Mod+Shift+M'))})" aria-keyshortcuts="${IS_MAC ? 'Meta+Shift+M' : 'Control+Shift+M'}"${dis}>${icon('network')}<span class="nav-badge" id="subagents-badge" hidden></span></button>
+      <button class="icon-btn" id="btn-term" type="button" aria-label="Terminals" title="Terminals (${esc(fmtKey('Mod+Shift+T'))})" aria-keyshortcuts="${IS_MAC ? 'Meta+Shift+T' : 'Control+Shift+T'}"${state.info && state.info.terminals === false ? ' hidden' : ''}${dis}>${icon('term')}</button>
+      <button class="icon-btn" id="btn-more" type="button" aria-label="More actions" aria-haspopup="menu" aria-expanded="false"${dis}>${icon('more')}</button>
+    </header>
+    <div class="msgs-wrap">
+      <div class="msgs" id="msgs" role="log" aria-label="Conversation"${loading ? ' aria-busy="true"' : ''}>
+        <div class="thread" id="thread"></div>
+      </div>
+      <button class="icon-btn jump" id="jump" type="button" aria-label="Scroll to latest message" hidden>${icon('down')}</button>
+    </div>
+    <div class="sr" id="sr" role="status"></div>
+    <form class="composer${loading ? ' is-skeleton' : ''}" id="composer" autocomplete="off"${loading ? ' aria-hidden="true" inert' : ''}>${composerHtml}</form>`;
+}
+
+/* Gray message shapes in the real thread layout: a user bubble, then an assistant reply of a few lines. */
+function threadSkeletonHTML() {
+  const line = (w) => `<span class="skel-block skel-line" style="width:${w}"></span>`;
+  const pair = (bubbleW, lines) => `
+    <div class="msg user"><div class="bubble skel-bubble" style="width:${bubbleW}"></div></div>
+    <div class="msg assistant"><div class="prose">${lines.map(line).join('')}</div></div>`;
+  return `<div class="thread-skeleton is-skeleton" aria-hidden="true">${pair('42%', ['92%', '78%', '85%', '40%'])}${pair('28%', ['88%', '64%'])}</div>`;
 }
 
 function updateHeader(chat) {
   const c = chat || (cur && cur.chat);
   if (!c || !$('#title')) return;
   $('#title').textContent = c.title;
-  $('#sub').textContent = `${providerLabel(c.provider)} · ${c.project}${c.folder ? ` / ${c.folder}` : ''} · ${MODE_TEXT[c.mode] || c.mode}`;
+  const sub = $('#sub');
+  sub.textContent = `${providerLabel(c.provider)} · ${c.project}${c.folder ? ` / ${c.folder}` : ''} · ${MODE_TEXT[c.mode] || c.mode}`;
+  sub.title = c.project_path || (state.info && state.info.project_paths && state.info.project_paths[c.project]) || '';
   const ml = $('#model-label');
   if (ml) ml.textContent = modelLabel(c.provider, c.model || '');
 }
@@ -2766,55 +3378,62 @@ async function renameChat(target) {
       setTimeout(() => input.scrollIntoView({ block: 'center', behavior: 'smooth' }), 300);
     });
   }
-  $('#f-rename', dlg).onsubmit = async (e) => {
+  $('#f-rename', dlg).onsubmit = (e) => {
     e.preventDefault();
     const val = $('#r-title', dlg).value.trim();
     if (!val) return;
-    const go = $('#r-go', dlg); go.setAttribute('aria-busy', 'true');
-    try {
-      const r = await getJSON('/chats/' + chat.id, { method: 'PATCH', body: JSON.stringify({ title: val }) });
-      chat.title = r.title;
-      if (cur && cur.chat.id === chat.id) {
-        cur.chat.title = r.title;
-        updateHeader();
-      }
-      dlg.close();
-      refreshList();
-    } catch (err) { go.removeAttribute('aria-busy'); handleErr(err); }
+    dlg.close();
+    if (val === chat.title) return;
+    // Optimistic: the new name shows at once and goes back to the old one if the computer rejects it.
+    const prev = chat.title;
+    optimisticChatUpdate(chat.id, { title: val }, { title: prev }, (r) => ({ title: r.title }), 'Couldn’t rename the chat');
   };
+}
+
+/* Small chat edits (rename, pin, move) change the screen first and send the request after. If the request fails,
+   the old values come back and a toast says what happened. While a request is out, the list poll does not
+   overwrite the new values with the old ones from the server. */
+function applyChatFields(chatId, fields) {
+  const item = state.chats.find((c) => c.id === chatId);
+  if (item) Object.assign(item, fields);
+  if (cur && cur.chat.id === chatId) {
+    Object.assign(cur.chat, fields);
+    updateHeader();
+  }
+  renderList();
+}
+async function optimisticChatUpdate(chatId, next, prev, fromServer, failMsg) {
+  applyChatFields(chatId, next);
+  state.pendingMutations = (state.pendingMutations || 0) + 1;
+  try {
+    const r = await getJSON('/chats/' + encodeURIComponent(chatId), { method: 'PATCH', body: JSON.stringify(next) });
+    state.pendingMutations--;
+    applyChatFields(chatId, fromServer(r));
+    refreshList();
+    return r;
+  } catch (err) {
+    state.pendingMutations--;
+    applyChatFields(chatId, prev);
+    if (err instanceof AuthError) handleErr(err);
+    else toast(`${failMsg}: ${err.message}`);
+    return null;
+  }
 }
 
 async function togglePin(target) {
   const chat = target || (cur && cur.chat);
   if (!chat) return;
   const next = !chat.pinned;
-  try {
-    const r = await getJSON('/chats/' + chat.id, { method: 'PATCH', body: JSON.stringify({ pinned: next }) });
-    chat.pinned = r.pinned;
-    if (cur && cur.chat.id === chat.id) cur.chat.pinned = r.pinned;
-    toast(r.pinned ? 'Pinned' : 'Unpinned');
-    refreshList();
-  } catch (err) { handleErr(err); }
+  const r = await optimisticChatUpdate(chat.id, { pinned: next }, { pinned: !next }, (res) => ({ pinned: !!res.pinned }), next ? 'Couldn’t pin the chat' : 'Couldn’t unpin the chat');
+  if (r) toast(r.pinned ? 'Pinned' : 'Unpinned');
 }
 
 async function moveChatFolderApi(chatId, folder) {
-  try {
-    const r = await getJSON('/chats/' + encodeURIComponent(chatId), {
-      method: 'PATCH',
-      body: JSON.stringify({ folder }),
-    });
-    const actualFolder = r.folder || '';
-    const item = state.chats.find((c) => c.id === chatId);
-    if (item) item.folder = actualFolder;
-    if (cur && cur.chat.id === chatId) {
-      cur.chat.folder = actualFolder;
-      updateHeader();
-    }
-    toast(actualFolder ? `Moved to ${actualFolder}` : 'Moved to project root');
-    await refreshList();
-  } catch (err) {
-    handleErr(err);
-  }
+  const item = state.chats.find((c) => c.id === chatId) || (cur && cur.chat.id === chatId ? cur.chat : null);
+  const prevFolder = item ? (item.folder || '') : '';
+  if (item && prevFolder === (folder || '')) return;
+  const r = await optimisticChatUpdate(chatId, { folder }, { folder: prevFolder }, (res) => ({ folder: res.folder || '' }), 'Couldn’t move the chat');
+  if (r) toast(r.folder ? `Moved to ${r.folder}` : 'Moved to project root');
 }
 
 async function openCreateFolder(project, parentFolder = '', onCreated = null) {
@@ -2828,14 +3447,16 @@ async function openCreateFolder(project, parentFolder = '', onCreated = null) {
   $('[data-close]', dlg).onclick = () => dlg.close();
   const input = $('#cf-name', dlg);
   if (input) requestAnimationFrame(() => input.focus());
+  const createKey = newIdemKey();
   $('#f-new-folder', dlg).onsubmit = async (e) => {
     e.preventDefault();
     const name = $('#cf-name', dlg).value.trim();
     if (!name) return;
     const go = $('#cf-go', dlg);
-    go.setAttribute('aria-busy', 'true');
+    if (go.disabled) return;
+    setBusy(go, true);
     try {
-      const res = await postJSON(`/projects/${encodeURIComponent(project)}/folders`, { name, parent: parentFolder });
+      const res = await postJSON(`/projects/${encodeURIComponent(project)}/folders`, { name, parent: parentFolder }, idemHeaders(createKey));
       state.folders[project] = res.folders || [];
       expandFolderAncestors(project, res.name);
       dlg.close();
@@ -2846,7 +3467,7 @@ async function openCreateFolder(project, parentFolder = '', onCreated = null) {
         refreshList();
       }
     } catch (err) {
-      go.removeAttribute('aria-busy');
+      setBusy(go, false);
       handleErr(err);
     }
   };
@@ -5548,6 +6169,227 @@ async function openFileMetadata(project, path, preloadedMeta) {
   }
 }
 
+async function openFolderPicker(opts = {}) {
+  const title = opts.title || 'Open folder';
+  const dlg = openSheet(`<h2>${esc(title)}</h2><p class="lede">Choose any folder on this computer to set the project scope.</p><div id="fb-body">${sheetSpinnerHtml()}</div><div class="actions"><button class="btn secondary" type="button" data-close>Cancel</button></div>`, title);
+  dlg.classList.add('wide');
+  const closeInit = $('[data-close]', dlg);
+  if (closeInit) closeInit.onclick = () => dlg.close();
+
+  const body = $('#fb-body', dlg);
+  let roots = [];
+  let currentData = null;
+  let showHidden = false;
+  let filterQuery = '';
+
+  async function loadRoots() {
+    try {
+      const res = await getJSON('/fs/roots');
+      roots = res.roots || [];
+      return res.default || '';
+    } catch {
+      return '';
+    }
+  }
+
+  async function browse(targetPath, allowFallback = false) {
+    body.innerHTML = sheetSpinnerHtml('Opening folder…');
+    let data;
+    try {
+      const qs = `?path=${encodeURIComponent(targetPath || '')}&show_hidden=${showHidden ? 1 : 0}`;
+      data = await getJSON('/fs/list' + qs);
+    } catch (e) {
+      if (allowFallback && targetPath) {
+        return browse('', false);
+      }
+      if (!dlg.open) return;
+      showSheetError(body, e, () => browse(targetPath, allowFallback));
+      return;
+    }
+    if (!dlg.open) return;
+    currentData = data;
+    renderPicker();
+  }
+
+  function renderPicker() {
+    if (!currentData || !dlg.open) return;
+    const q = filterQuery.trim().toLowerCase();
+    const entries = (currentData.entries || []).filter((it) => !q || it.name.toLowerCase().includes(q));
+
+    const rootsHtml = roots.length
+      ? `<div class="fb-roots">${roots.map((r) => {
+          const active = r.path === currentData.path ? ' is-active' : '';
+          return `<button type="button" class="fb-root-pill${active}" data-root-path="${esc(r.path)}">${esc(r.label)}</button>`;
+        }).join('')}</div>`
+      : '';
+
+    const crumbs = currentData.crumbs || [];
+    const crumbsHtml = crumbs.map((c, idx) => {
+      const isLast = idx === crumbs.length - 1;
+      const btn = `<button type="button" class="crumb-btn" data-fb-path="${esc(c.path)}">${esc(c.label)}</button>`;
+      return isLast ? btn : `${btn}<span class="crumb-sep">/</span>`;
+    }).join('');
+
+    const upBtnHtml = currentData.parent
+      ? `<button type="button" class="btn secondary icon-btn" id="btn-fb-up" aria-label="Up one folder" title="Up one folder">${icon('back')}</button>`
+      : '';
+
+    const listHtml = entries.length
+      ? entries.map((it) => {
+          const badges = [
+            it.is_git ? '<span class="fb-badge fb-badge-git">git</span>' : '',
+            it.existing_project ? `<span class="fb-badge fb-badge-open">${esc(it.existing_project)}</span>` : '',
+          ].filter(Boolean).join('');
+          return `
+            <button type="button" class="file-row fb-dir-row" data-dir-path="${esc(it.path)}">
+              ${icon('folder')}
+              <div class="file-row-info">
+                <span class="file-row-name">${esc(it.name)}</span>
+              </div>
+              ${badges ? `<span class="fb-badges">${badges}</span>` : ''}
+              ${icon('chevRight')}
+            </button>`;
+        }).join('')
+      : `<div class="files-empty">${q ? 'No matching subfolders' : 'No subfolders here'}</div>`;
+
+    const truncHtml = currentData.truncated
+      ? '<div class="files-notice files-notice-truncated">Showing first 1,000 subfolders; use filter or type path.</div>'
+      : '';
+
+    const actionLabel = currentData.existing_project
+      ? `Use “${currentData.existing_project}”`
+      : `Open “${currentData.name}”`;
+
+    body.innerHTML = `
+      <form class="fb-path-form" id="fb-path-form">
+        <input type="text" class="fb-path-input" id="fb-path-input" value="${esc(currentData.path)}" placeholder="Paste or type folder path…" aria-label="Folder path" autocomplete="off" spellcheck="false">
+        <button class="btn secondary" type="submit">Go</button>
+      </form>
+      ${rootsHtml}
+      <div class="files-crumbs-bar">
+        ${upBtnHtml}
+        <div class="files-crumbs">${crumbsHtml}</div>
+        <button type="button" class="btn secondary icon-btn" id="btn-fb-mkdir" aria-label="New folder here" title="New folder">${icon('folderPlus')}</button>
+        <button type="button" class="btn secondary icon-btn" id="btn-fb-hidden" aria-label="${showHidden ? 'Hide hidden folders' : 'Show hidden folders'}" title="${showHidden ? 'Hide dotfiles' : 'Show hidden folders'}">${icon('search')}</button>
+      </div>
+      <form class="files-mkdir" id="fb-mkdir-form" hidden>
+        <input type="text" id="fb-mkdir-name" maxlength="200" placeholder="New folder name" aria-label="New folder name" autocomplete="off">
+        <button class="btn" type="submit">Create</button>
+        <button class="btn secondary" type="button" id="fb-mkdir-cancel">Cancel</button>
+      </form>
+      ${truncHtml}
+      <input type="search" class="files-filter" id="fb-filter" placeholder="Filter folders…" value="${esc(filterQuery)}" aria-label="Filter folders">
+      <div class="files-list fb-list">${listHtml}</div>
+      <div class="fb-footer">
+        <div class="fb-scope">
+          <span class="fb-scope-label">Project scope</span>
+          <code class="fb-scope-path">${esc(currentData.path)}</code>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn secondary" id="btn-fb-cancel">Cancel</button>
+          <button type="button" class="btn primary" id="btn-fb-open">${esc(actionLabel)}</button>
+        </div>
+      </div>
+    `;
+
+    $('#fb-path-form', body).onsubmit = (e) => {
+      e.preventDefault();
+      const val = $('#fb-path-input', body).value.trim();
+      if (!val) return;
+      filterQuery = '';
+      browse(val, false);
+    };
+    $$('[data-root-path]', body).forEach((b) => {
+      b.onclick = () => {
+        filterQuery = '';
+        browse(b.dataset.rootPath, false);
+      };
+    });
+    const upBtn = $('#btn-fb-up', body);
+    if (upBtn) {
+      upBtn.onclick = () => {
+        filterQuery = '';
+        browse(currentData.parent, false);
+      };
+    }
+    $$('[data-fb-path]', body).forEach((b) => {
+      b.onclick = () => {
+        filterQuery = '';
+        browse(b.dataset.fbPath, false);
+      };
+    });
+    const mkdirForm = $('#fb-mkdir-form', body);
+    const mkdirInput = $('#fb-mkdir-name', body);
+    $('#btn-fb-mkdir', body).onclick = () => {
+      mkdirForm.hidden = !mkdirForm.hidden;
+      if (!mkdirForm.hidden) mkdirInput.focus();
+    };
+    $('#fb-mkdir-cancel', body).onclick = () => {
+      mkdirForm.hidden = true;
+      mkdirInput.value = '';
+    };
+    mkdirForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const name = mkdirInput.value.trim();
+      if (!name) return;
+      try {
+        const created = await postJSON('/fs/mkdir', { parent: currentData.path, name });
+        filterQuery = '';
+        toast('Folder created');
+        browse(created.path, false);
+      } catch (err) {
+        handleErr(err);
+      }
+    };
+    $('#btn-fb-hidden', body).onclick = () => {
+      showHidden = !showHidden;
+      browse(currentData.path, false);
+    };
+    const filterEl = $('#fb-filter', body);
+    if (filterEl) {
+      filterEl.oninput = (e) => {
+        filterQuery = e.target.value;
+        renderPicker();
+        const nextFilter = $('#fb-filter', body);
+        if (nextFilter) {
+          nextFilter.focus();
+          nextFilter.setSelectionRange(filterQuery.length, filterQuery.length);
+        }
+      };
+    }
+    $$('.fb-dir-row', body).forEach((row) => {
+      row.onclick = () => {
+        filterQuery = '';
+        browse(row.dataset.dirPath, false);
+      };
+    });
+    $('#btn-fb-cancel', body).onclick = () => dlg.close();
+    const openBtn = $('#btn-fb-open', body);
+    openBtn.onclick = async () => {
+      openBtn.disabled = true;
+      openBtn.setAttribute('aria-busy', 'true');
+      try {
+        const res = await postJSON('/projects/open', { path: currentData.path });
+        if (state.info) {
+          if (Array.isArray(res.projects)) state.info.projects = res.projects;
+          if (res.project_paths) state.info.project_paths = res.project_paths;
+        }
+        dlg.close();
+        if (opts.onSelect) opts.onSelect(res);
+      } catch (err) {
+        openBtn.disabled = false;
+        openBtn.removeAttribute('aria-busy');
+        handleErr(err);
+      }
+    };
+  }
+
+  const defaultRoot = await loadRoots();
+  if (!dlg.open) return;
+  const start = opts.initialPath || defaultRoot;
+  await browse(start, !!opts.initialPath);
+}
+
 async function openFiles(initialPath, projectOverride) {
   const project = projectOverride || (cur && cur.chat && cur.chat.project);
   if (!project) return;
@@ -6035,17 +6877,76 @@ async function exportChat() {
   } catch (e) { handleErr(e); }
 }
 
-async function deleteChat(target) {
+/* Deleting a chat is undoable: it leaves the screen at once, and the DELETE request goes out only after the
+   Undo toast has had its time. Leaving the page sends any waiting deletes right away (keepalive). */
+const CHAT_UNDO_MS = 8000;
+const pendingChatDeletes = new Map();   // chat id -> { timer, commit }
+function sendChatDelete(id, keepalive = false) {
+  const unlock = sessionStorage.getItem('ag_unlock');
+  if (keepalive) {
+    return fetch('/api/chats/' + id, {
+      method: 'DELETE',
+      keepalive: true,
+      headers: { Authorization: 'Bearer ' + token, ...(unlock ? { 'X-Unlock': unlock } : {}) },
+    }).catch(() => {});
+  }
+  return api('/chats/' + id, { method: 'DELETE' });
+}
+function deleteChat(target) {
   const chat = target || (cur && cur.chat);
   if (!chat) return;
   const id = chat.id;
-  const ok = await confirmSheet({ title: 'Delete this chat?', body: 'The conversation is removed from this computer. This can’t be undone.', confirm: 'Delete', danger: true });
-  if (!ok) return;
-  try { await api('/chats/' + id, { method: 'DELETE' }); } catch (e) { return handleErr(e); }
-  delete state.drafts[id];
-  if (cur && cur.chat.id === id) location.hash = '#/';
-  refreshList();
+  if (pendingChatDeletes.has(id)) return;
+  const wasOpen = !!(cur && cur.chat.id === id);
+  const index = state.chats.findIndex((c) => c.id === id);
+  const summary = index >= 0 ? state.chats[index] : chat;
+  const restore = () => {
+    if (!state.chats.some((c) => c.id === id)) {
+      state.chats.splice(Math.min(Math.max(index, 0), state.chats.length), 0, summary);
+    }
+    renderList();
+  };
+  state.chats = state.chats.filter((c) => c.id !== id);
+  if (state.chatCache) state.chatCache.delete(id);
+  if (wasOpen) location.hash = '#/';
+  renderList();
+
+  const entry = {
+    timer: null,
+    async commit(keepalive = false) {
+      clearTimeout(entry.timer);
+      if (!pendingChatDeletes.has(id)) return;
+      pendingChatDeletes.delete(id);
+      try {
+        await sendChatDelete(id, keepalive);
+        delete state.drafts[id];
+      } catch (e) {
+        restore();
+        if (e instanceof AuthError) return handleErr(e);
+        toast(`Couldn’t delete the chat: ${e.message}`);
+        return;
+      }
+      if (!keepalive) refreshList();
+    },
+  };
+  entry.timer = setTimeout(() => entry.commit(), CHAT_UNDO_MS);
+  pendingChatDeletes.set(id, entry);
+  toast('Chat deleted', {
+    actionLabel: 'Undo',
+    duration: CHAT_UNDO_MS,
+    onAction: () => {
+      if (!pendingChatDeletes.has(id)) return;
+      clearTimeout(entry.timer);
+      pendingChatDeletes.delete(id);
+      restore();
+      if (wasOpen) location.hash = '#/c/' + id;
+      toast('Chat restored');
+    },
+  });
 }
+addEventListener('pagehide', () => {
+  for (const entry of [...pendingChatDeletes.values()]) entry.commit(true);
+});
 
 
 
@@ -6057,17 +6958,24 @@ function toolArg(input) {
 }
 
 function assistantHTML(events, live, noSpinner) {
-  const blocks = [], toolById = {}, approvalById = {};
+  const blocks = [], toolById = {}, approvalById = {}, subToolCounts = {};
+  const subUtil = window.SubagentsUtil || (typeof SubagentsUtil !== 'undefined' ? SubagentsUtil : null);
   let foot = '', denials = [];
   for (const ev of events) {
     if (ev.type === 'text') {
       const last = blocks[blocks.length - 1];
       if (last && last.kind === 'text') last.text += ev.text; else blocks.push({ kind: 'text', text: ev.text });
     } else if (ev.type === 'tool_use') {
-      const b = { kind: 'tool', id: String(ev.id), name: ev.name, arg: toolArg(ev.input), result: null };
+      const isSub = !!(subUtil && subUtil.isSubagentTool(ev.name, ev.input));
+      const b = { kind: 'tool', id: String(ev.id), name: ev.name, arg: toolArg(ev.input), result: null, isSubagent: isSub, input: ev.input || {} };
       toolById[ev.id] = b; blocks.push(b);
     } else if (ev.type === 'tool_result') {
       if (toolById[ev.id]) toolById[ev.id].result = ev;
+    } else if (ev.type === 'subagent_tool_use') {
+      const pid = String(ev.parent_id || '');
+      if (pid) subToolCounts[pid] = (subToolCounts[pid] || 0) + 1;
+    } else if (ev.type === 'subagent_tool_result') {
+      // Nested subagent tool results are displayed inside the Subagents Map inspector.
     } else if (ev.type === 'approval') {
       const cmd = ev.command != null ? String(ev.command) : (toolArg(ev.input) || '');
       const b = {
@@ -6201,6 +7109,14 @@ function assistantHTML(events, live, noSpinner) {
     }
     const status = !b.result ? '<span class="st"><span class="spin"></span></span>'
       : b.result.is_error ? `<span class="st err">${icon('x')}</span>` : `<span class="st">${icon('check')}</span>`;
+    if (b.isSubagent) {
+      const subCount = subToolCounts[b.id] || 0;
+      const countPill = subCount ? `<span class="subagent-pill">${subCount} tool${subCount === 1 ? '' : 's'}</span>` : '';
+      const mapBtn = `<button class="btn-sm subagent-map-link" type="button" data-open-subagents="${esc(b.id)}">Map</button>`;
+      const head = `<span class="ic">${icon('network')}</span><span class="name">${esc(b.name)}</span><span class="arg">${esc(b.arg)}</span>${countPill}${mapBtn}${status}`;
+      const preHtml = (b.result && b.result.text) ? `<pre>${esc(b.result.text)}</pre>` : '';
+      return `<details class="tool tool-subagent" data-id="${esc(b.id)}"${state.openTools.has(b.id) ? ' open' : ''}><summary>${head}</summary>${preHtml}</details>`;
+    }
     const head = `<span class="ic">${icon('term')}</span><span class="name">${esc(b.name)}</span><span class="arg">${esc(b.arg)}</span>${status}`;
     const preHtml = (b.result && b.result.text) ? `<pre>${esc(b.result.text)}</pre>` : '';
     return `<details class="tool" data-id="${esc(b.id)}"${state.openTools.has(b.id) ? ' open' : ''}><summary>${head}</summary>${preHtml}</details>`;
@@ -6217,6 +7133,13 @@ function assistantHTML(events, live, noSpinner) {
   return html;
 }
 
+function backgroundWaitHTML(tasks) {
+  const list = (tasks || []).map((t) => (t && t.description) || 'a background task');
+  const what = list.length === 1 ? list[0] : `${list.length} background tasks`;
+  return `<span class="wait-text">Waiting for ${esc(what)}. You can keep chatting; it reports back when done.</span>`
+    + '<button class="btn secondary sm" type="button" data-stop-background>Stop</button>';
+}
+
 function msgHTML(m) {
   if (m.role === 'user') {
     let attHtml = '';
@@ -6231,7 +7154,8 @@ function msgHTML(m) {
 /* ---- sending + streaming ---- */
 async function sendMessage(view) {
   if (!view) view = cur;
-  if (!view || view.live) return;
+  if (!view || (view.live && !view.live.waiting) || view.sending) return;
+  const followUp = !!view.live;              // the agent is idle but waiting on its background tasks
   if (view.uploading > 0) return;            // wait for attachments to finish uploading
   const input = $('#input');
   let text = input.value.trim();
@@ -6251,7 +7175,10 @@ async function sendMessage(view) {
   const userMsg = { role: 'user', text, attachments: labels };
   view.chat.messages.push(userMsg);
   const slot = view.els.thread && view.els.thread.querySelector('.live-slot');
-  if (slot) {
+  if (followUp && slot) {
+    // The live reply is still on screen; show the message after it.
+    slot.insertAdjacentHTML('afterend', msgHTML(userMsg));
+  } else if (slot) {
     const temp = document.createElement('div');
     temp.innerHTML = msgHTML(userMsg);
     while (temp.firstChild) slot.parentNode.insertBefore(temp.firstChild, slot);
@@ -6260,11 +7187,29 @@ async function sendMessage(view) {
   }
   view.scrollToEnd(true);
 
+  // Same text and files as a failed send: reuse its key, so if that send did reach the computer it is not run twice.
+  const sendSig = JSON.stringify([text, attachments]);
+  if (!view.sendKey || view.sendKey.sig !== sendSig) view.sendKey = { sig: sendSig, key: newIdemKey() };
+  view.sending = true;
+  if (view.els.send) view.els.send.disabled = true;
   try {
     const body = attachments.length ? { text, attachments } : { text };
-    await api(`/chats/${view.chat.id}/messages`, { method: 'POST', body: JSON.stringify(body) });
+    await api(`/chats/${view.chat.id}/messages`, { method: 'POST', body: JSON.stringify(body), ...idemHeaders(view.sendKey.key) });
+    view.sendKey = null;
+    view.sending = false;
+    if (view.els.send) view.els.send.disabled = false;
+    if (followUp) {
+      // The earlier reply was saved when the message went in: end its stream here and show the chat as saved.
+      view.gen++;
+      if (view.ctrl) { view.ctrl.abort(); view.ctrl = null; }
+      view.live = null;
+      try { view.chat = await getJSON('/chats/' + view.chat.id); } catch {}
+      view.renderThread();
+    }
     view.attach();
   } catch (e) {
+    view.sending = false;
+    if (view.els.send) view.els.send.disabled = false;
     if (e instanceof AuthError) return handleErr(e);
     toast(e.message);
     input.value = text;
@@ -6274,10 +7219,9 @@ async function sendMessage(view) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) return;
-  refreshList();
-  if (cur && (cur.live || (cur.chat && cur.chat.running))) cur.recover();
+  if (!document.hidden) revalidateVisible();
 });
+window.addEventListener('focus', revalidateVisible);
 
 /* ---- copy buttons on code blocks ---- */
 document.addEventListener('click', async (e) => {
@@ -6285,6 +7229,14 @@ document.addEventListener('click', async (e) => {
   const ok = await copyText(b.closest('.md-code').querySelector('code').textContent);
   b.textContent = ok ? 'Copied' : 'Copy failed'; b.classList.toggle('done', ok);
   setTimeout(() => { b.textContent = 'Copy'; b.classList.remove('done'); }, 1600);
+});
+
+/* ---- stop an agent that is waiting on its background tasks ---- */
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-stop-background]');
+  if (!b || !cur || !cur.live) return;
+  b.disabled = true;
+  cur.stop();
 });
 
 /* ---- approval copy button ---- */
@@ -6354,6 +7306,15 @@ document.addEventListener('click', (e) => {
   openModelPicker();
 });
 
+/* ---- subagent map jump button inside tool card ---- */
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-open-subagents]');
+  if (!b) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openSubagentsMap(b.dataset.openSubagents);
+});
+
 /* ---- tool collapse state ---- */
 document.addEventListener('toggle', (e) => {
   const d = e.target;
@@ -6416,6 +7377,1936 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+function updateSubagentsBadge(view) {
+  const badge = $('#subagents-badge');
+  const btn = $('#btn-subagents');
+  if (!badge || !btn || !view || !view.chat) return;
+  const subUtil = window.SubagentsUtil || (typeof SubagentsUtil !== 'undefined' ? SubagentsUtil : null);
+  if (!subUtil) return;
+  const g = subUtil.buildSubagentGraph(view.chat, view.live ? view.live.events : null);
+  const total = g.stats.totalSubagents;
+  const running = g.stats.runningCount;
+  if (total > 0) {
+    badge.hidden = false;
+    badge.textContent = total > 99 ? '99+' : String(total);
+    btn.classList.toggle('is-running', running > 0);
+  } else {
+    badge.hidden = true;
+    badge.textContent = '';
+    btn.classList.remove('is-running');
+  }
+}
+
+/* xterm.js is ~0.5 MB, so it loads the first time a terminal opens rather than with the app. */
+let xtermLoading = null;
+function loadXterm() {
+  if (window.Terminal && window.FitAddon) return Promise.resolve();
+  if (xtermLoading) return xtermLoading;
+  if (!document.querySelector('link[data-xterm-css]')) {
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = '/vendor/xterm/xterm.css';
+    css.dataset.xtermCss = '1';
+    document.head.appendChild(css);
+  }
+  const load = (src) => new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = src;
+    el.onload = () => resolve();
+    el.onerror = () => reject(new Error('Failed to load ' + src));
+    document.head.appendChild(el);
+  });
+  xtermLoading = load('/vendor/xterm/xterm.js')
+    .then(() => Promise.all([load('/vendor/xterm/addon-fit.js'), load('/vendor/xterm/addon-web-links.js').catch(() => {})]))
+    .catch((e) => { xtermLoading = null; throw e; });
+  return xtermLoading;
+}
+
+async function openTerminals(defaultProject = '') {
+  if (state.info && state.info.terminals === false) {
+    return toast('Terminals are disabled in config.json');
+  }
+  const tUtil = window.TerminalUtil || (typeof TerminalUtil !== 'undefined' ? TerminalUtil : null);
+  const dlg = openViewer('Terminals');
+  const body = $('.viewer-body', dlg);
+  body.classList.add('term-viewer');
+
+  body.innerHTML = `
+    <header class="bar viewer-bar term-bar">
+      <button type="button" class="icon-btn" id="btn-term-back" aria-label="Close terminals">${icon('back')}</button>
+      <div class="term-tabs" role="tablist" aria-label="Terminal sessions"></div>
+    </header>
+    <div class="term-main" id="term-main"></div>`;
+  $('#btn-term-back', dlg).onclick = () => dlg.close();
+
+  const projects = (state.info && state.info.projects) || [];
+  const cachedTerm = readCachedJSON('ag_cached_terminals', null);
+  const cachedFavs = readCachedJSON('ag_cached_term_favorites', []);
+  let shells = (cachedTerm && Array.isArray(cachedTerm.shells))
+    ? cachedTerm.shells
+    : ((state.info && state.info.terminal_shells) || []);
+  let sessions = (cachedTerm && Array.isArray(cachedTerm.sessions)) ? cachedTerm.sessions : [];
+  let favorites = Array.isArray(cachedFavs) ? cachedFavs : [];
+  state.termFavorites = favorites;
+  let activeId = sessions.length ? sessions[0].id : null;
+  let showLauncher = sessions.length === 0;
+  let selectedProject = (defaultProject && projects.includes(defaultProject))
+    ? defaultProject
+    : (cur && cur.chat && cur.chat.project && projects.includes(cur.chat.project) ? cur.chat.project : (projects[0] || ''));
+
+  let streamCtrl = null;
+  let streamConnectedId = null;
+  let refreshFavSheet = null;
+  const pendingTermDeletes = new Map();
+  const pendingFavDeletes = new Map();
+
+  function flushPendingDeletes(useKeepalive = false) {
+    for (const [sid, entry] of pendingTermDeletes.entries()) {
+      clearTimeout(entry.timer);
+      pendingTermDeletes.delete(sid);
+      entry.commit(useKeepalive);
+    }
+    for (const [fid, entry] of pendingFavDeletes.entries()) {
+      clearTimeout(entry.timer);
+      pendingFavDeletes.delete(fid);
+      entry.commit(useKeepalive);
+    }
+  }
+
+  function abortStream() {
+    if (streamCtrl) {
+      streamCtrl.abort();
+      streamCtrl = null;
+    }
+    streamConnectedId = null;
+  }
+
+  function termLauncherSkeletonHtml() {
+    const cards = Array.from({ length: 4 }, () => `
+      <div class="term-shell-card is-skeleton" aria-hidden="true">
+        <div class="term-shell-top"><span class="skel-block" style="width:46px;height:20px"></span><span class="skel-block" style="width:40px;height:14px"></span></div>
+        <div class="skel-block" style="width:68%;height:18px;margin-top:4px"></div>
+        <div class="skel-block" style="width:42%;height:12px"></div>
+      </div>`).join('');
+    return `<div class="term-launcher"><div class="term-launcher-head"><div><h2>Start a terminal</h2><p class="lede">Loading available shells…</p></div></div><div class="term-shell-grid">${cards}</div></div>`;
+  }
+
+  function activeSession() {
+    return sessions.find((s) => s.id === activeId) || null;
+  }
+
+  function matchingFavorites(sess) {
+    if (!tUtil) return favorites;
+    return tUtil.filterFavorites(favorites, {
+      scope: 'matching',
+      shell: sess ? sess.shell : '',
+      project: sess ? sess.project : selectedProject,
+    });
+  }
+
+  async function spawnShell(shellId, project, idemKey = '') {
+    const proj = project || selectedProject;
+    if (!proj) {
+      toast('Pick a project folder first');
+      return null;
+    }
+    const key = idemKey || (tUtil ? tUtil.makeIdempotencyKey() : '');
+    const created = await postJSON(
+      '/terminals',
+      { shell: shellId, project: proj },
+      key ? { headers: { 'Idempotency-Key': key } } : {},
+    );
+    sessions.unshift(created);
+    writeCachedJSON('ag_cached_terminals', { shells, sessions, ts: Date.now() });
+    showLauncher = false;
+    selectSession(created.id);
+    return created;
+  }
+
+  async function runFavoriteCommand(fav) {
+    if (!fav || !fav.command) return;
+    let sess = activeSession();
+    const targetProj = fav.project && projects.includes(fav.project) ? fav.project : selectedProject;
+    if (!sess || showLauncher || (fav.shell && sess.shell !== fav.shell && shells.some((s) => s.id === fav.shell))) {
+      const preferredShell = (fav.shell && shells.some((s) => s.id === fav.shell))
+        ? fav.shell
+        : ((shells.find((s) => s.id === 'powershell') || shells.find((s) => s.id === 'pwsh') || shells[0])?.id || '');
+      if (!preferredShell) return toast('No terminal shell available');
+      try {
+        sess = await spawnShell(preferredShell, targetProj);
+      } catch (e) {
+        return handleErr(e);
+      }
+    }
+    if (!sess || !sess.alive) {
+      return toast('Terminal session is not running');
+    }
+    const payload = fav.command + (sess.pty ? '\r' : '\n');
+    if (xt && xt.sid === sess.id) {
+      if (!sess.pty) xt.term.write(fav.command + '\r\n');
+      sendRaw(payload);
+    } else {
+      api(`/terminals/${encodeURIComponent(sess.id)}/input`, {
+        method: 'POST',
+        body: JSON.stringify({ data: payload }),
+      }).catch(handleErr);
+    }
+    toast(`Ran: ${fav.label}`);
+  }
+
+  function renderFavoritesBar() {
+    const bar = $('#term-favs-bar', dlg);
+    if (!bar) return;
+    const sess = activeSession();
+    const list = matchingFavorites(sess).filter((f) => f.pinned !== false);
+    const countEl = $('#term-fav-count', dlg);
+    if (countEl) countEl.textContent = String(matchingFavorites(sess).length);
+
+    if (!list.length) {
+      bar.innerHTML = `<button type="button" class="term-fav-chip term-fav-add-chip" id="btn-term-fav-add-empty">${icon('star')}<span>Add favorite command…</span></button>`;
+      const addBtn = $('#btn-term-fav-add-empty', bar);
+      if (addBtn) addBtn.onclick = () => openFavoritesSheet();
+      return;
+    }
+
+    bar.innerHTML = list.map((f) =>
+      `<button type="button" class="term-fav-chip" data-run-fav="${esc(f.id)}" title="${esc(f.command)}">${icon('star')}<span>${esc(f.label)}</span></button>`
+    ).join('') + `<button type="button" class="term-fav-chip term-fav-manage-chip" id="btn-term-fav-manage" title="Manage favorites">Manage</button>`;
+
+    $$('[data-run-fav]', bar).forEach((btn) => {
+      btn.onclick = () => {
+        const fav = favorites.find((x) => x.id === btn.dataset.runFav);
+        if (fav) runFavoriteCommand(fav);
+      };
+    });
+    const mgBtn = $('#btn-term-fav-manage', bar);
+    if (mgBtn) mgBtn.onclick = () => openFavoritesSheet();
+  }
+
+  function openRenameTabSheet(sess) {
+    if (!sess) return;
+    const rdlg = openSheet(`
+      <form id="f-term-rename">
+        <h2>Rename terminal</h2>
+        <p class="lede">Give this ${esc(sess.label)} session a clear tab name.</p>
+        <label for="term-rename-input">Title</label>
+        <input id="term-rename-input" type="text" maxlength="80" value="${esc(sess.title)}" required>
+        <div class="actions">
+          <button type="button" class="btn secondary" data-close>Cancel</button>
+          <button type="submit" class="btn" id="btn-term-rename-go">Save</button>
+        </div>
+      </form>`, 'Rename terminal');
+    const rInp = $('#term-rename-input', rdlg);
+    if (rInp) { rInp.focus(); rInp.select(); }
+    $('#f-term-rename', rdlg).onsubmit = async (e) => {
+      e.preventDefault();
+      const nextTitle = (rInp.value || '').trim();
+      if (!nextTitle) return;
+      const prevTitle = sess.title;
+      sess.title = nextTitle;
+      renderTabs();
+      rdlg.close();
+      try {
+        const updated = await api(`/terminals/${encodeURIComponent(sess.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ title: nextTitle }),
+        }).then((r) => r.json());
+        const idx = sessions.findIndex((x) => x.id === sess.id);
+        if (idx >= 0) sessions[idx] = { ...sessions[idx], ...updated };
+        renderTabs();
+      } catch (err) {
+        sess.title = prevTitle;
+        renderTabs();
+        handleErr(err);
+      }
+    };
+  }
+
+  function openFavoritesSheet(opts = {}) {
+    const sess = activeSession();
+    const curShell = sess ? sess.shell : '';
+    const curProj = sess ? sess.project : selectedProject;
+    let scope = 'matching';
+    let filterQ = '';
+    let editingId = null;
+
+    const shellOptionsHtml = (selVal) => [
+      `<option value=""${!selVal ? ' selected' : ''}>Any shell</option>`,
+      ...shells.map((s) => `<option value="${esc(s.id)}"${selVal === s.id ? ' selected' : ''}>${esc(s.label)}</option>`),
+    ].join('');
+
+    const projOptionsHtml = (selVal) => [
+      `<option value=""${!selVal ? ' selected' : ''}>All projects</option>`,
+      ...projects.map((p) => `<option value="${esc(p)}"${selVal === p ? ' selected' : ''}>${esc(p)}</option>`),
+    ].join('');
+
+    const fdlg = openSheet(`
+      <div class="term-favs-sheet">
+        <div class="term-favs-head">
+          <div>
+            <h2>Favorite commands</h2>
+            <p class="lede">Save one-tap commands for PowerShell and your shells.</p>
+          </div>
+          <button type="button" class="icon-btn" data-close aria-label="Close favorites">${icon('x')}</button>
+        </div>
+        <div class="term-favs-controls">
+          <div class="submap-mode-toggle" role="tablist">
+            <button type="button" class="btn-sm is-active" data-fav-scope="matching">Matching</button>
+            <button type="button" class="btn-sm" data-fav-scope="all">All</button>
+          </div>
+          <input id="fav-search" type="search" placeholder="Filter favorites…" autocomplete="off">
+        </div>
+        <div id="fav-list" class="term-fav-list"></div>
+        <form id="f-fav-add" class="term-fav-form">
+          <h3>Add favorite command</h3>
+          <label for="fav-label">Label</label>
+          <input id="fav-label" type="text" maxlength="60" placeholder="e.g. Git status" required>
+          <label for="fav-cmd">Command</label>
+          <textarea id="fav-cmd" rows="2" maxlength="2000" spellcheck="false" placeholder="e.g. Get-ChildItem -Force" required>${esc(opts.prefillCommand || '')}</textarea>
+          <div class="term-fav-scopes">
+            <div>
+              <label for="fav-shell">Shell</label>
+              <select id="fav-shell">${shellOptionsHtml(curShell)}</select>
+            </div>
+            <div>
+              <label for="fav-proj">Project</label>
+              <select id="fav-proj">${projOptionsHtml(curProj)}</select>
+            </div>
+          </div>
+          <label class="term-fav-pin-check"><input type="checkbox" id="fav-pin" checked> Pin to favorites bar</label>
+          <div class="actions">
+            <button type="button" class="btn secondary" data-close>Close</button>
+            <button type="submit" class="btn" id="btn-fav-submit">Save favorite</button>
+          </div>
+        </form>
+      </div>`, 'Favorite commands');
+
+    function syncFavoritesState(nextList) {
+      favorites = nextList;
+      state.termFavorites = favorites;
+      writeCachedJSON('ag_cached_term_favorites', favorites);
+      renderFavoritesBar();
+      if (refreshFavSheet) refreshFavSheet();
+      else if (fdlg.isConnected) renderFavList();
+    }
+    refreshFavSheet = () => { if (fdlg.isConnected) renderFavList(); };
+    fdlg.addEventListener('close', () => { refreshFavSheet = null; });
+
+    function renderFavList() {
+      const box = $('#fav-list', fdlg);
+      if (!box) return;
+      const visible = tUtil
+        ? tUtil.filterFavorites(favorites, { scope, shell: curShell, project: curProj, query: filterQ })
+        : favorites;
+
+      if (!visible.length) {
+        const starters = tUtil ? tUtil.defaultStarterFavorites(curShell || 'powershell') : [];
+        const starterHtml = starters.map((st, idx) =>
+          `<button type="button" class="term-fav-chip" data-add-starter="${idx}">${icon('plus')}<span>${esc(st.label)}</span></button>`
+        ).join('');
+        box.innerHTML = `<div class="term-fav-empty">
+          <p class="empty-sub">No matching favorites yet. Quick-add a starter:</p>
+          <div class="term-fav-starters">${starterHtml}</div>
+        </div>`;
+        $$('[data-add-starter]', box).forEach((b) => {
+          b.onclick = async () => {
+            const st = starters[+b.dataset.addStarter];
+            if (!st) return;
+            const tempId = tUtil ? tUtil.makeIdempotencyKey().replace(/-/g, '') : String(Date.now());
+            const idemKey = tUtil ? tUtil.makeIdempotencyKey() : '';
+            const optimistic = {
+              id: tempId,
+              label: st.label,
+              command: st.command,
+              shell: st.shell || '',
+              project: curProj || '',
+              pinned: true,
+              created: Date.now() / 1000,
+              updated: Date.now() / 1000,
+            };
+            b.disabled = true;
+            syncFavoritesState([optimistic, ...favorites]);
+            try {
+              const created = await postJSON('/terminals/favorites', {
+                label: st.label,
+                command: st.command,
+                shell: st.shell || '',
+                project: curProj || '',
+                pinned: true,
+              }, idemKey ? { headers: { 'Idempotency-Key': idemKey } } : {});
+              syncFavoritesState(favorites.map((x) => x.id === tempId ? created : x));
+            } catch (err) {
+              syncFavoritesState(favorites.filter((x) => x.id !== tempId));
+              handleErr(err);
+            } finally {
+              b.disabled = false;
+            }
+          };
+        });
+        return;
+      }
+
+      box.innerHTML = visible.map((f) => {
+        if (editingId === f.id) {
+          return `<form class="term-fav-edit" data-edit-form="${esc(f.id)}">
+            <input type="text" name="label" maxlength="60" value="${esc(f.label)}" required aria-label="Favorite label">
+            <textarea name="command" rows="2" maxlength="2000" spellcheck="false" required aria-label="Favorite command">${esc(f.command)}</textarea>
+            <div class="term-fav-scopes">
+              <select name="shell" aria-label="Shell scope">${shellOptionsHtml(f.shell || '')}</select>
+              <select name="project" aria-label="Project scope">${projOptionsHtml(f.project || '')}</select>
+            </div>
+            <div class="term-fav-edit-actions">
+              <button type="button" class="btn secondary btn-sm" data-cancel-edit>Cancel</button>
+              <button type="submit" class="btn btn-sm">Update</button>
+            </div>
+          </form>`;
+        }
+        const meta = [f.shell || 'any shell', f.project || 'all projects'].join(' · ');
+        return `<div class="term-fav-row" data-fav-id="${esc(f.id)}">
+          <div class="term-fav-info">
+            <div class="term-fav-title-row">
+              <span class="term-fav-name">${esc(f.label)}</span>
+              <span class="term-fav-meta">${esc(meta)}</span>
+            </div>
+            <code class="term-fav-cmd">${esc(f.command)}</code>
+          </div>
+          <div class="term-fav-actions">
+            <button type="button" class="btn-sm term-fav-run" data-fav-run="${esc(f.id)}">${icon('play')}<span>Run</span></button>
+            <button type="button" class="btn-sm" data-fav-insert="${esc(f.id)}">Insert</button>
+            <button type="button" class="icon-btn term-fav-pin${f.pinned !== false ? ' is-pinned' : ''}" data-fav-pin="${esc(f.id)}" aria-label="${f.pinned !== false ? 'Unpin' : 'Pin'}">${icon('star')}</button>
+            <button type="button" class="icon-btn" data-fav-edit="${esc(f.id)}" aria-label="Edit ${esc(f.label)}">${icon('edit')}</button>
+            <button type="button" class="icon-btn danger" data-fav-del="${esc(f.id)}" aria-label="Delete ${esc(f.label)}">${icon('trash')}</button>
+          </div>
+        </div>`;
+      }).join('');
+
+      $$('[data-fav-run]', box).forEach((b) => {
+        b.onclick = () => {
+          const fav = favorites.find((x) => x.id === b.dataset.favRun);
+          fdlg.close();
+          if (fav) runFavoriteCommand(fav);
+        };
+      });
+      $$('[data-fav-insert]', box).forEach((b) => {
+        b.onclick = () => {
+          const fav = favorites.find((x) => x.id === b.dataset.favInsert);
+          if (!fav) return;
+          if (xt) {
+            fdlg.addEventListener('close', () => { if (xt) xt.term.focus(); }, { once: true });
+            fdlg.close();
+            handleInput(fav.command);
+          } else {
+            fdlg.close();
+            toast('Start a terminal first');
+          }
+        };
+      });
+      $$('[data-fav-pin]', box).forEach((b) => {
+        b.onclick = async () => {
+          const fav = favorites.find((x) => x.id === b.dataset.favPin);
+          if (!fav) return;
+          const prevPinned = fav.pinned !== false;
+          const nextPinned = !prevPinned;
+          syncFavoritesState(favorites.map((x) => x.id === fav.id ? { ...x, pinned: nextPinned } : x));
+          try {
+            const updated = await api(`/terminals/favorites/${encodeURIComponent(fav.id)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ pinned: nextPinned }),
+            }).then((r) => r.json());
+            syncFavoritesState(favorites.map((x) => x.id === fav.id ? updated : x));
+          } catch (err) {
+            syncFavoritesState(favorites.map((x) => x.id === fav.id ? { ...x, pinned: prevPinned } : x));
+            handleErr(err);
+          }
+        };
+      });
+      $$('[data-fav-edit]', box).forEach((b) => {
+        b.onclick = () => {
+          editingId = b.dataset.favEdit;
+          renderFavList();
+        };
+      });
+      $$('[data-cancel-edit]', box).forEach((b) => {
+        b.onclick = () => {
+          editingId = null;
+          renderFavList();
+        };
+      });
+      $$('[data-edit-form]', box).forEach((formEl) => {
+        formEl.onsubmit = async (e) => {
+          e.preventDefault();
+          const fid = formEl.dataset.editForm;
+          const orig = favorites.find((x) => x.id === fid);
+          if (!orig) return;
+          const patch = {
+            label: formEl.elements.label.value.trim(),
+            command: formEl.elements.command.value.trim(),
+            shell: formEl.elements.shell.value,
+            project: formEl.elements.project.value,
+          };
+          editingId = null;
+          syncFavoritesState(favorites.map((x) => x.id === fid ? { ...x, ...patch } : x));
+          try {
+            const updated = await api(`/terminals/favorites/${encodeURIComponent(fid)}`, {
+              method: 'PATCH',
+              body: JSON.stringify(patch),
+            }).then((r) => r.json());
+            syncFavoritesState(favorites.map((x) => x.id === fid ? updated : x));
+          } catch (err) {
+            syncFavoritesState(favorites.map((x) => x.id === fid ? orig : x));
+            handleErr(err);
+          }
+        };
+      });
+      $$('[data-fav-del]', box).forEach((b) => {
+        b.onclick = () => {
+          const fid = b.dataset.favDel;
+          const idx = favorites.findIndex((x) => x.id === fid);
+          if (idx < 0) return;
+          const removed = favorites[idx];
+          syncFavoritesState(favorites.filter((x) => x.id !== fid));
+          const commitDelete = (useKeepalive = false) => {
+            api(`/terminals/favorites/${encodeURIComponent(fid)}`, {
+              method: 'DELETE',
+              ...(useKeepalive ? { keepalive: true } : {}),
+            }).catch((err) => {
+              const restored = favorites.slice();
+              restored.splice(Math.min(idx, restored.length), 0, removed);
+              syncFavoritesState(restored);
+              handleErr(err);
+            });
+          };
+          const timer = setTimeout(() => {
+            pendingFavDeletes.delete(fid);
+            commitDelete(false);
+          }, 6000);
+          pendingFavDeletes.set(fid, { timer, commit: commitDelete });
+          toast(`Removed "${removed.label}"`, {
+            actionLabel: 'Undo',
+            duration: 6000,
+            onAction: () => {
+              const entry = pendingFavDeletes.get(fid);
+              if (!entry) return;
+              clearTimeout(entry.timer);
+              pendingFavDeletes.delete(fid);
+              const restored = favorites.slice();
+              restored.splice(Math.min(idx, restored.length), 0, removed);
+              syncFavoritesState(restored);
+            },
+          });
+        };
+      });
+    }
+
+    $$('[data-fav-scope]', fdlg).forEach((btn) => {
+      btn.onclick = () => {
+        scope = btn.dataset.favScope;
+        $$('[data-fav-scope]', fdlg).forEach((b) => b.classList.toggle('is-active', b === btn));
+        renderFavList();
+      };
+    });
+    const searchEl = $('#fav-search', fdlg);
+    if (searchEl) {
+      searchEl.oninput = () => {
+        filterQ = searchEl.value;
+        renderFavList();
+      };
+    }
+
+    const addForm = $('#f-fav-add', fdlg);
+    const submitBtn = $('#btn-fav-submit', fdlg);
+    let addIdemKey = tUtil ? tUtil.makeIdempotencyKey() : '';
+    addForm.addEventListener('input', () => {
+      addIdemKey = tUtil ? tUtil.makeIdempotencyKey() : '';
+    });
+    addForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const label = $('#fav-label', fdlg).value.trim();
+      const command = $('#fav-cmd', fdlg).value.trim();
+      const shell = $('#fav-shell', fdlg).value;
+      const project = $('#fav-proj', fdlg).value;
+      const pinned = $('#fav-pin', fdlg).checked;
+      if (!label || !command) return;
+      const key = addIdemKey || (tUtil ? tUtil.makeIdempotencyKey() : '');
+      addIdemKey = key;
+      const tempId = tUtil ? tUtil.makeIdempotencyKey().replace(/-/g, '') : String(Date.now());
+      const optimistic = {
+        id: tempId,
+        label,
+        command,
+        shell,
+        project,
+        pinned,
+        created: Date.now() / 1000,
+        updated: Date.now() / 1000,
+      };
+      submitBtn.disabled = true;
+      submitBtn.setAttribute('aria-busy', 'true');
+      syncFavoritesState([optimistic, ...favorites]);
+      try {
+        const created = await postJSON(
+          '/terminals/favorites',
+          { label, command, shell, project, pinned },
+          key ? { headers: { 'Idempotency-Key': key } } : {},
+        );
+        syncFavoritesState(favorites.map((x) => x.id === tempId ? created : x));
+        addForm.reset();
+        $('#fav-shell', fdlg).value = curShell;
+        $('#fav-proj', fdlg).value = curProj;
+        $('#fav-pin', fdlg).checked = true;
+        addIdemKey = tUtil ? tUtil.makeIdempotencyKey() : '';
+        toast('Favorite saved');
+      } catch (err) {
+        syncFavoritesState(favorites.filter((x) => x.id !== tempId));
+        handleErr(err);
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.removeAttribute('aria-busy');
+      }
+    };
+
+    renderFavList();
+    if (opts.prefillCommand) {
+      const lbl = $('#fav-label', fdlg);
+      if (lbl) lbl.focus();
+    }
+  }
+
+  function renderTabs() {
+    const strip = $('.term-tabs', dlg);
+    if (!strip) return;
+    const tabsHtml = sessions.map((s) => {
+      const isActive = !showLauncher && s.id === activeId;
+      const dotCls = s.alive ? 'alive' : 'exited';
+      const customLabel = s.title && !s.title.startsWith(s.label + ' · ') ? s.title : s.shell;
+      return `<div class="term-tab${isActive ? ' is-active' : ''}${tUtil && tUtil.isPowerShell(s.shell) ? ' is-ps' : ''}" data-term-tab="${esc(s.id)}">
+        <button type="button" class="term-tab-btn" data-select-term="${esc(s.id)}" title="${esc(s.title || s.label)}">
+          <span class="term-dot ${dotCls}" aria-hidden="true"></span>
+          <span class="term-tab-shell">${esc(customLabel)}</span>
+          <span class="term-tab-proj">${esc(s.project)}</span>
+        </button>
+        <button type="button" class="term-tab-close" data-close-term="${esc(s.id)}" aria-label="Close ${esc(s.label)}">${icon('x')}</button>
+      </div>`;
+    }).join('');
+    strip.innerHTML = `${tabsHtml}<button type="button" class="term-new-btn${showLauncher ? ' is-active' : ''}" id="btn-term-new">${icon('plus')}<span>New</span></button>`;
+
+    $$('[data-select-term]', strip).forEach((b) => {
+      b.onclick = () => {
+        showLauncher = false;
+        withViewTransition(() => selectSession(b.dataset.selectTerm));
+      };
+      b.ondblclick = () => {
+        const s = sessions.find((x) => x.id === b.dataset.selectTerm);
+        if (s) openRenameTabSheet(s);
+      };
+    });
+    $$('[data-close-term]', strip).forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation();
+        const sid = b.dataset.closeTerm;
+        const idx = sessions.findIndex((x) => x.id === sid);
+        if (idx < 0) return;
+        const removed = sessions[idx];
+        const wasActive = activeId === sid;
+        if (wasActive) abortStream();
+        sessions = sessions.filter((x) => x.id !== sid);
+        writeCachedJSON('ag_cached_terminals', { shells, sessions, ts: Date.now() });
+        if (wasActive) {
+          activeId = sessions.length ? sessions[0].id : null;
+          if (!activeId) showLauncher = true;
+        }
+        if (activeId && !showLauncher && streamConnectedId !== activeId) {
+          selectSession(activeId);
+        } else {
+          renderWorkspace();
+        }
+        const commitClose = (useKeepalive = false) => {
+          api('/terminals/' + encodeURIComponent(sid), {
+            method: 'DELETE',
+            ...(useKeepalive ? { keepalive: true } : {}),
+          }).catch((err) => {
+            if (err && /No such terminal/i.test(err.message || '')) return;
+            const restored = sessions.slice();
+            restored.splice(Math.min(idx, restored.length), 0, removed);
+            sessions = restored;
+            writeCachedJSON('ag_cached_terminals', { shells, sessions, ts: Date.now() });
+            renderWorkspace();
+            handleErr(err);
+          });
+        };
+        const timer = setTimeout(() => {
+          pendingTermDeletes.delete(sid);
+          commitClose(false);
+        }, 6000);
+        pendingTermDeletes.set(sid, { timer, commit: commitClose });
+        toast(`Closed ${removed.label}`, {
+          actionLabel: 'Undo',
+          duration: 6000,
+          onAction: () => {
+            const entry = pendingTermDeletes.get(sid);
+            if (!entry) return;
+            clearTimeout(entry.timer);
+            pendingTermDeletes.delete(sid);
+            const restored = sessions.slice();
+            restored.splice(Math.min(idx, restored.length), 0, removed);
+            sessions = restored;
+            writeCachedJSON('ag_cached_terminals', { shells, sessions, ts: Date.now() });
+            showLauncher = false;
+            selectSession(sid);
+          },
+        });
+      };
+    });
+    const newBtn = $('#btn-term-new', strip);
+    if (newBtn) {
+      newBtn.onclick = () => {
+        showLauncher = !showLauncher || !activeId;
+        withViewTransition(() => renderWorkspace());
+      };
+    }
+  }
+
+  /* ---- the terminal itself: xterm.js on a real pseudo-terminal on the host ---- */
+
+  const TERM_THEME = {
+    background: '#0c0c0f',
+    foreground: '#e4e4e7',
+    cursor: '#e4e4e7',
+    cursorAccent: '#0c0c0f',
+    selectionBackground: 'rgba(96, 165, 250, 0.35)',
+    black: '#18181b', red: '#f87171', green: '#4ade80', yellow: '#facc15',
+    blue: '#60a5fa', magenta: '#c084fc', cyan: '#22d3ee', white: '#e4e4e7',
+    brightBlack: '#71717a', brightRed: '#fca5a5', brightGreen: '#86efac', brightYellow: '#fde047',
+    brightBlue: '#93c5fd', brightMagenta: '#d8b4fe', brightCyan: '#67e8f9', brightWhite: '#fafafa',
+  };
+  const TERM_FONT_KEY = 'ag_term_font';
+  const isCoarse = () => matchMedia('(pointer: coarse)').matches;
+
+  // Termux's two rows, plus a scrollable row of the punctuation a phone keyboard hides.
+  const EXTRA_KEY_ROWS = [
+    [['ESC', 'ESC'], ['/', '/'], ['-', '-'], ['HOME', 'HOME'], ['UP', '↑', 1], ['END', 'END'], ['PGUP', 'PGUP']],
+    [['TAB', 'TAB'], ['CTRL', 'CTRL'], ['ALT', 'ALT'], ['LEFT', '←', 1], ['DOWN', '↓', 1], ['RIGHT', '→', 1], ['PGDN', 'PGDN']],
+  ];
+  const EXTRA_PUNCT = ['|', '~', '`', '\\', ':', ';', '"', "'", '$', '&', '*', '<', '>', '{', '}', '[', ']', '(', ')', '=', '_', '!', '#', '%', '^', '?', '@', '+'];
+
+  let xt = null; // { term, fit, sid, pty, lastSeq, replayUntil, line, outBuf, sending, mods, sentSize, ro, resizeTimer }
+
+  function termFontSize() {
+    const saved = parseInt(LS.get(TERM_FONT_KEY) || '', 10);
+    if (saved >= 9 && saved <= 24) return saved;
+    return isCoarse() ? 13 : 14;
+  }
+
+  function setTermFontSize(delta) {
+    const next = Math.max(9, Math.min(24, termFontSize() + delta));
+    LS.set(TERM_FONT_KEY, String(next));
+    if (xt) {
+      xt.term.options.fontSize = next;
+      fitAndResize(true);
+    }
+  }
+
+  function disposeXterm() {
+    if (!xt) return;
+    const x = xt;
+    xt = null;
+    clearTimeout(x.resizeTimer);
+    try { if (x.ro) x.ro.disconnect(); } catch {}
+    try { x.term.dispose(); } catch {}
+  }
+
+  function fitAndResize(immediate = false) {
+    const x = xt;
+    if (!x) return;
+    try { x.fit.fit(); } catch {}
+    const cols = x.term.cols, rows = x.term.rows;
+    if (!(cols >= 10 && rows >= 4)) return;
+    const size = `${cols}x${rows}`;
+    if (size === x.sentSize) return;
+    clearTimeout(x.resizeTimer);
+    x.resizeTimer = setTimeout(() => {
+      if (x !== xt || !dlg.open) return;
+      x.sentSize = size;
+      api(`/terminals/${encodeURIComponent(x.sid)}/resize`, {
+        method: 'POST',
+        body: JSON.stringify({ cols, rows }),
+      }).catch(() => { x.sentSize = ''; });
+    }, immediate ? 0 : 120);
+  }
+
+  // Keystrokes go out one request at a time, in order; whatever is typed meanwhile rides along with the next one.
+  const inputQueues = new Map(); // session id -> { buf, sending }
+  function sendRaw(data, sid = activeId) {
+    const sess = sessions.find((s) => s.id === sid);
+    if (!data || !sess || !sess.alive) return;
+    let q = inputQueues.get(sid);
+    if (!q) {
+      q = { buf: '', sending: false };
+      inputQueues.set(sid, q);
+    }
+    q.buf += data;
+    pumpInput(sid, q);
+  }
+
+  async function pumpInput(sid, q) {
+    if (q.sending || !q.buf) return;
+    const chunk = q.buf;
+    q.buf = '';
+    q.sending = true;
+    try {
+      await api(`/terminals/${encodeURIComponent(sid)}/input`, {
+        method: 'POST',
+        body: JSON.stringify({ data: chunk }),
+      });
+    } catch (e) {
+      if (e instanceof AuthError) handleErr(e);
+      else if (!/not running|stdin is closed/i.test(e.message || '')) toast(e.message);
+    } finally {
+      q.sending = false;
+      if (q.buf) pumpInput(sid, q);
+      else inputQueues.delete(sid);
+    }
+  }
+
+  function interruptActive() {
+    const sess = activeSession();
+    if (!sess || !sess.alive) return;
+    if (xt && xt.pty && xt.sid === sess.id) {
+      sendRaw('\x03');
+    } else {
+      if (xt && xt.sid === sess.id) {
+        xt.line = '';
+        xt.term.write('^C\r\n');
+      }
+      api(`/terminals/${encodeURIComponent(sess.id)}/interrupt`, { method: 'POST' }).catch(handleErr);
+    }
+  }
+
+  // Input that already has its modifiers applied.
+  function handleInput(data) {
+    const x = xt;
+    if (!x || !data) return;
+    if (x.pty) {
+      sendRaw(data);
+      return;
+    }
+    const r = tUtil ? tUtil.pipeLineEdit(x.line, data) : { buf: '', echo: data, submit: [data], interrupt: false };
+    x.line = r.buf;
+    if (r.echo) x.term.write(r.echo);
+    if (r.interrupt) {
+      const sess = activeSession();
+      if (sess && sess.alive) api(`/terminals/${encodeURIComponent(sess.id)}/interrupt`, { method: 'POST' }).catch(handleErr);
+    }
+    for (const line of r.submit) sendRaw(line + '\n');
+  }
+
+  function renderModKeys() {
+    const bar = $('#term-extra-keys', dlg);
+    if (!bar || !xt) return;
+    for (const m of ['ctrl', 'alt']) {
+      const b = $(`[data-xk="${m.toUpperCase()}"]`, bar);
+      if (b) {
+        b.classList.toggle('is-on', !!xt.mods[m]);
+        b.setAttribute('aria-pressed', xt.mods[m] ? 'true' : 'false');
+      }
+    }
+  }
+
+  function clearMods() {
+    if (!xt || (!xt.mods.ctrl && !xt.mods.alt)) return;
+    xt.mods.ctrl = false;
+    xt.mods.alt = false;
+    renderModKeys();
+  }
+
+  function pressExtraKey(k) {
+    const x = xt;
+    if (!x) return;
+    if (k === 'CTRL' || k === 'ALT') {
+      const m = k.toLowerCase();
+      x.mods[m] = !x.mods[m];
+      renderModKeys();
+      return;
+    }
+    if (k === 'INT') {
+      clearMods();
+      interruptActive();
+      return;
+    }
+    const seq = tUtil
+      ? tUtil.keySequence(k, { ctrl: x.mods.ctrl, alt: x.mods.alt, appCursor: !!(x.term.modes && x.term.modes.applicationCursorKeysMode) })
+      : k;
+    clearMods();
+    if (seq === '\x03') interruptActive();
+    else handleInput(seq);
+  }
+
+  function bindExtraKeys(bar) {
+    if (!bar) return;
+    let repeatTimer = null;
+    const stopRepeat = () => {
+      clearTimeout(repeatTimer);
+      clearInterval(repeatTimer);
+      repeatTimer = null;
+    };
+    // Never take focus from the terminal, so the phone keyboard stays up while these are tapped.
+    bar.addEventListener('mousedown', (e) => e.preventDefault());
+    bar.addEventListener('pointerdown', (e) => {
+      const b = e.target.closest('[data-xk]');
+      if (!b) return;
+      e.preventDefault();
+      stopRepeat();
+      if (navigator.vibrate && isCoarse()) { try { navigator.vibrate(8); } catch {} }
+      pressExtraKey(b.dataset.xk);
+      if (b.dataset.repeat) {
+        repeatTimer = setTimeout(() => {
+          repeatTimer = setInterval(() => pressExtraKey(b.dataset.xk), 70);
+        }, 380);
+      }
+    });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach((t) => bar.addEventListener(t, stopRepeat));
+    // Keyboard activation (Enter/Space on a focused key) arrives as a click with no pointer.
+    bar.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-xk]');
+      if (b && e.detail === 0) pressExtraKey(b.dataset.xk);
+    });
+  }
+
+  function extraKeysHtml() {
+    const keyBtn = ([k, label, repeat]) =>
+      `<button type="button" class="term-xk${k.length > 1 && label === k ? ' is-word' : ''}" data-xk="${esc(k)}"${repeat ? ' data-repeat="1"' : ''}${k === 'CTRL' || k === 'ALT' ? ' aria-pressed="false"' : ''} aria-label="${esc(k)}">${esc(label)}</button>`;
+    const rows = EXTRA_KEY_ROWS.map((row) => `<div class="term-xk-row">${row.map(keyBtn).join('')}</div>`).join('');
+    const punct = [['INT', '^C'], ...EXTRA_PUNCT.map((c) => [c, c])].map(keyBtn).join('');
+    return `${rows}<div class="term-xk-row term-xk-punct">${punct}</div>`;
+  }
+
+  function termBufferText() {
+    if (!xt) return '';
+    const b = xt.term.buffer.active;
+    const lines = [];
+    for (let i = 0; i < b.length; i++) {
+      const line = b.getLine(i);
+      lines.push(line ? line.translateToString(true) : '');
+    }
+    return lines.join('\n').replace(/\n+$/, '');
+  }
+
+  async function pasteIntoTerminal() {
+    if (!xt) return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        xt.term.paste(text);
+        xt.term.focus();
+      }
+    } catch {
+      toast('Paste is blocked here. Long-press the terminal and paste instead.');
+    }
+  }
+
+  function updateStatusUI() {
+    const sess = activeSession();
+    if (!sess) return;
+    const statusPill = $('#term-status-pill', dlg);
+    const restartBtn = $('#btn-term-restart', dlg);
+    const exited = $('#term-exited', dlg);
+    if (statusPill) {
+      statusPill.textContent = sess.alive ? 'Running' : `Exited (${sess.exit_code ?? '?'})`;
+      statusPill.className = 'term-status-pill ' + (sess.alive ? 'alive' : 'exited');
+    }
+    if (restartBtn) restartBtn.hidden = !!sess.alive;
+    if (exited) {
+      exited.hidden = !!sess.alive;
+      const label = $('.term-exited-label', exited);
+      if (label) label.textContent = `Process exited with code ${sess.exit_code ?? '?'}`;
+    }
+  }
+
+  function handleTermEvent(sess, x, ev, out) {
+    if (typeof ev.seq === 'number') {
+      if (ev.seq <= x.lastSeq) return out;
+      x.lastSeq = ev.seq;
+    }
+    if (ev.type === 'output') return out + (ev.data || '');
+    if (ev.type === 'input') {
+      // Pipe mode echoes typing locally, so only replayed history needs the input written back.
+      return (!x.pty && ev.seq < x.replayUntil) ? out + (ev.data || '') : out;
+    }
+    const curSess = sessions.find((s) => s.id === x.sid) || sess;
+    if (ev.type === 'exit') {
+      curSess.alive = false;
+      curSess.exit_code = ev.exit_code;
+      renderTabs();
+      updateStatusUI();
+      return out + `\r\n\x1b[2m[process exited with code ${ev.exit_code ?? '?'}]\x1b[0m\r\n`;
+    }
+    if (ev.type === 'meta') {
+      curSess.alive = true;
+      curSess.exit_code = null;
+      curSess.pid = ev.pid;
+      if (typeof ev.pty === 'boolean' && ev.pty !== x.pty) {
+        x.pty = ev.pty;
+        curSess.pty = ev.pty;
+        x.term.options.convertEol = !ev.pty;
+      }
+      renderTabs();
+      updateStatusUI();
+    }
+    return out;
+  }
+
+  async function startStream(sess) {
+    abortStream();
+    const x = xt;
+    if (!x || x.sid !== sess.id) return;
+    const ctrl = new AbortController();
+    streamCtrl = ctrl;
+    streamConnectedId = sess.id;
+    let failures = 0;
+    while (!ctrl.signal.aborted && dlg.open && xt === x) {
+      try {
+        const r = await api(`/terminals/${encodeURIComponent(sess.id)}/stream?start=${x.lastSeq + 1}`, { signal: ctrl.signal });
+        failures = 0;
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let out = '';
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) continue;
+            let ev;
+            try { ev = JSON.parse(line); } catch { continue; }
+            if (ev.type === 'ping') continue;
+            out = handleTermEvent(sess, x, ev, out);
+          }
+          if (out && xt === x) x.term.write(out);
+        }
+      } catch (e) {
+        if (ctrl.signal.aborted || e.name === 'AbortError') break;
+        if (e instanceof AuthError) { handleErr(e); break; }
+        if (/No such terminal|404/i.test(e.message || '')) break;
+        failures++;
+      }
+      if (ctrl.signal.aborted || !dlg.open || xt !== x) break;
+      await new Promise((res) => setTimeout(res, Math.min(10000, 800 * 2 ** Math.min(failures, 4))));
+    }
+    if (streamCtrl === ctrl) {
+      streamCtrl = null;
+      streamConnectedId = null;
+    }
+  }
+
+  async function mountXterm(sess, host) {
+    disposeXterm();
+    abortStream();
+    try {
+      await loadXterm();
+    } catch (e) {
+      host.innerHTML = `<p class="term-load-err">Could not load the terminal: ${esc(e.message || String(e))}</p>`;
+      return;
+    }
+    if (!dlg.open || activeId !== sess.id || !host.isConnected) return;
+    const term = new window.Terminal({
+      fontFamily: 'ui-monospace, "SF Mono", Menlo, "Cascadia Mono", Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace',
+      fontSize: termFontSize(),
+      lineHeight: 1.12,
+      cursorBlink: true,
+      scrollback: 5000,
+      convertEol: !sess.pty,
+      macOptionIsMeta: true,
+      theme: TERM_THEME,
+    });
+    const fit = new window.FitAddon.FitAddon();
+    term.loadAddon(fit);
+    if (window.WebLinksAddon && window.WebLinksAddon.WebLinksAddon) {
+      term.loadAddon(new window.WebLinksAddon.WebLinksAddon((ev, uri) => window.open(uri, '_blank', 'noopener')));
+    }
+    term.open(host);
+    const x = {
+      term, fit, sid: sess.id, pty: !!sess.pty,
+      lastSeq: -1, replayUntil: Number(sess.seq) || 0,
+      line: '',
+      mods: { ctrl: false, alt: false },
+      sentSize: '', ro: null, resizeTimer: null,
+    };
+    xt = x;
+    term.onData((data) => {
+      if (xt !== x) return;
+      let d = data;
+      if (x.mods.ctrl || x.mods.alt) {
+        d = tUtil ? tUtil.applyModifiers(d, x.mods) : d;
+        clearMods();
+      }
+      if (!x.pty && d === '\x03') interruptActive();
+      else handleInput(d);
+    });
+    term.onBinary((data) => { if (xt === x && x.pty) sendRaw(data); });
+    fitAndResize(true);
+    x.ro = new ResizeObserver(() => fitAndResize());
+    x.ro.observe(host);
+    renderModKeys();
+    startStream(sess);
+    if (!isCoarse()) term.focus();
+  }
+
+  function selectSession(sid) {
+    activeId = sid;
+    renderWorkspace();
+  }
+
+  async function clearActive() {
+    const sess = activeSession();
+    if (!sess) return;
+    try {
+      await api(`/terminals/${encodeURIComponent(sess.id)}/clear`, { method: 'POST' });
+    } catch (err) {
+      return handleErr(err);
+    }
+    if (xt && xt.sid === sess.id) {
+      xt.term.reset();
+      if (xt.pty && sess.alive) sendRaw('\x0c'); // the shell redraws its prompt on a clean screen
+    }
+  }
+
+  async function restartActive() {
+    const sess = activeSession();
+    if (!sess) return;
+    try {
+      const updated = await postJSON(`/terminals/${encodeURIComponent(sess.id)}/restart`, {});
+      const idx = sessions.findIndex((x) => x.id === sess.id);
+      if (idx >= 0) sessions[idx] = updated;
+      selectSession(sess.id);
+    } catch (e) {
+      handleErr(e);
+    }
+  }
+
+  async function sendTermInput(rawText) {
+    handleInput(rawText);
+  }
+
+  function renderWorkspace() {
+    renderTabs();
+    const content = $('#term-main', dlg);
+    if (!content) return;
+
+    if (showLauncher || !activeSession()) {
+      disposeXterm();
+      abortStream();
+      const projOpts = projects.map((p) => `<option value="${esc(p)}"${p === selectedProject ? ' selected' : ''}>${esc(p)}</option>`).join('');
+      const shellCards = shells.map((sh) => `
+        <button type="button" class="term-shell-card${tUtil && tUtil.isPowerShell(sh.id) ? ' is-ps' : ''}" data-spawn-shell="${esc(sh.id)}">
+          <div class="term-shell-top">
+            <span class="term-shell-prompt">${esc(sh.prompt)}</span>
+            <span class="term-shell-cat">${esc(sh.category === 'repl' ? 'REPL' : (sh.category === 'custom' ? 'Custom' : 'Shell'))}</span>
+          </div>
+          <div class="term-shell-name">${esc(sh.label)}</div>
+          <div class="term-shell-id">${esc(sh.id)}</div>
+        </button>`).join('');
+
+      content.innerHTML = `
+        <div class="term-launcher">
+          <div class="term-launcher-head">
+            <div>
+              <h2>Start a terminal</h2>
+              <p class="lede">Pick a project folder and shell or REPL on the host machine.</p>
+            </div>
+            <button type="button" class="btn secondary btn-sm" id="btn-term-favs-launcher">${icon('star')}<span>Favorites</span><span class="term-fav-count">${favorites.length}</span></button>
+          </div>
+          <div class="term-proj-row">
+            <label for="term-proj-sel">Project folder</label>
+            <select id="term-proj-sel">${projOpts || '<option value="">No projects available</option>'}</select>
+          </div>
+          <div class="term-shell-grid">${shellCards || '<p class="empty-sub">No shells detected on host.</p>'}</div>
+          ${sessions.length ? '<div class="actions"><button type="button" class="btn secondary" id="btn-term-cancel-new">Back to active terminal</button></div>' : ''}
+        </div>`;
+
+      const favLauncherBtn = $('#btn-term-favs-launcher', content);
+      if (favLauncherBtn) favLauncherBtn.onclick = () => openFavoritesSheet();
+      const projSel = $('#term-proj-sel', content);
+      if (projSel) {
+        projSel.onchange = () => { selectedProject = projSel.value; };
+      }
+      const cancelBtn = $('#btn-term-cancel-new', content);
+      if (cancelBtn) {
+        cancelBtn.onclick = () => { showLauncher = false; renderWorkspace(); };
+      }
+      $$('[data-spawn-shell]', content).forEach((card) => {
+        let spawnKey = tUtil ? tUtil.makeIdempotencyKey() : '';
+        card.onclick = async () => {
+          if (!selectedProject) return toast('Pick a project folder first');
+          card.disabled = true;
+          card.setAttribute('aria-busy', 'true');
+          try {
+            await spawnShell(card.dataset.spawnShell, selectedProject, spawnKey);
+            spawnKey = tUtil ? tUtil.makeIdempotencyKey() : '';
+          } catch (e) {
+            handleErr(e);
+          } finally {
+            card.disabled = false;
+            card.removeAttribute('aria-busy');
+          }
+        };
+      });
+      return;
+    }
+
+    const sess = activeSession();
+    if (xt && xt.sid === sess.id && $('#term-xterm', content) && xt.term.element && xt.term.element.isConnected) {
+      // Same session already on screen: only refresh the chrome around it.
+      updateStatusUI();
+      renderFavoritesBar();
+      return;
+    }
+    const cwd = sess.cwd || '';
+    const favCount = matchingFavorites(sess).length;
+
+    content.innerHTML = `
+      <div class="term-workspace">
+        <div class="term-toolbar">
+          <div class="term-meta-info">
+            <span class="term-shell-badge">${esc(sess.label)}</span>
+            <span class="term-cwd" title="${esc(cwd)}">${esc(sess.project)}</span>
+          </div>
+          <div class="term-toolbar-actions">
+            <span class="term-status-pill ${sess.alive ? 'alive' : 'exited'}" id="term-status-pill">${sess.alive ? 'Running' : `Exited (${sess.exit_code ?? '?'})`}</span>
+            <button type="button" class="btn-sm" id="btn-term-restart" title="Restart shell"${sess.alive ? ' hidden' : ''}>${icon('play')}<span>Restart</span></button>
+            <button type="button" class="btn-sm" id="btn-term-favs" title="Favorite commands (${esc(fmtKey('Mod+Shift+F'))})" aria-label="Favorite commands">${icon('star')}<span class="term-fav-count" id="term-fav-count">${favCount}</span></button>
+            <button type="button" class="btn-sm" id="btn-term-copy" title="Copy output" aria-label="Copy terminal output">${icon('copy')}</button>
+            <button type="button" class="btn-sm" id="btn-term-more" title="Terminal options" aria-label="Terminal options" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
+          </div>
+        </div>
+        <div class="term-favs-bar" id="term-favs-bar" role="toolbar" aria-label="Favorite commands"></div>
+        <div class="term-screen-wrap">
+          <div class="term-xterm" id="term-xterm"></div>
+          <div class="term-exited" id="term-exited"${sess.alive ? ' hidden' : ''}>
+            <span class="term-exited-label">Process exited with code ${esc(String(sess.exit_code ?? '?'))}</span>
+            <button type="button" class="btn secondary sm" id="btn-term-inline-restart">Restart</button>
+          </div>
+        </div>
+        <div class="term-extra-keys" id="term-extra-keys" role="toolbar" aria-label="Extra keys">${extraKeysHtml()}</div>
+      </div>`;
+
+    $('#btn-term-favs', content).onclick = () => openFavoritesSheet();
+    const termMoreBtn = $('#btn-term-more', content);
+    if (termMoreBtn) {
+      termMoreBtn.onclick = (e) => {
+        if ($('#menu')) return closeMenu();
+        openMenu(e.currentTarget, [
+          { icon: 'copy', label: 'Paste', run: () => pasteIntoTerminal() },
+          { icon: 'zap', label: 'Send Ctrl+C', run: () => interruptActive() },
+          { icon: 'trash', label: 'Clear screen', shortcut: 'Ctrl+L', run: () => clearActive() },
+          { icon: 'plus', label: 'Bigger text', run: () => setTermFontSize(1) },
+          { icon: 'minus', label: 'Smaller text', run: () => setTermFontSize(-1) },
+          {
+            icon: 'star',
+            label: 'Run favorite',
+            submenu: () => ({
+              label: 'Run favorite',
+              plain: true,
+              items: matchingFavorites(sess).map((fav) => ({
+                icon: 'play',
+                label: fav.label,
+                run: () => runFavoriteCommand(fav),
+              })),
+              footer: { icon: 'star', label: 'Manage favorites…', run: () => openFavoritesSheet() },
+            }),
+          },
+          {
+            icon: 'plus',
+            label: 'New shell',
+            submenu: () => ({
+              label: 'New shell',
+              plain: true,
+              items: shells.map((sh) => ({
+                icon: 'term',
+                label: `${sh.label} (${sess.project})`,
+                run: () => spawnShell(sh.id, sess.project).catch(handleErr),
+              })),
+            }),
+          },
+          { icon: 'edit', label: 'Rename tab', run: () => openRenameTabSheet(sess) },
+          { icon: 'play', label: 'Restart shell', run: () => restartActive() },
+          { icon: 'search', label: 'Command menu…', shortcut: 'Mod+K', run: () => openCommandMenu() },
+        ]);
+      };
+    }
+    $('#btn-term-copy', content).onclick = async () => {
+      const sel = xt && xt.sid === sess.id ? xt.term.getSelection() : '';
+      if (await copyText(sel || termBufferText())) toast(sel ? 'Selection copied' : 'Terminal output copied');
+    };
+    $('#btn-term-restart', content).onclick = restartActive;
+    $('#btn-term-inline-restart', content).onclick = restartActive;
+    bindExtraKeys($('#term-extra-keys', content));
+
+    renderFavoritesBar();
+    mountXterm(sess, $('#term-xterm', content));
+  }
+
+  state.termViewer = {
+    dlg,
+    runFavorite: (fav) => runFavoriteCommand(fav),
+    openFavorites: () => openFavoritesSheet(),
+    clearActive: () => clearActive(),
+    interruptActive: () => interruptActive(),
+    restartActive: () => restartActive(),
+    showLauncher: () => { showLauncher = true; renderWorkspace(); },
+    selectSession: (sid) => { showLauncher = false; selectSession(sid); },
+    renameActive: () => openRenameTabSheet(activeSession()),
+    getContext: () => ({
+      sessions,
+      activeId,
+      showLauncher,
+      favorites,
+      shells,
+      selectedProject,
+    }),
+  };
+
+  async function revalidateTerminals(isInitial = false) {
+    const mainEl = $('#term-main', dlg);
+    const shouldShowSkel = isInitial && !shells.length && !sessions.length && mainEl;
+    const cancelSkel = shouldShowSkel ? scheduleDelayedSkeleton(mainEl, termLauncherSkeletonHtml, 300) : () => {};
+    try {
+      const [termData, favData] = await Promise.all([
+        getJSON('/terminals'),
+        getJSON('/terminals/favorites').catch(() => null),
+      ]);
+      cancelSkel();
+      if (!dlg.open) return;
+      shells = termData.shells || [];
+      sessions = (termData.sessions || []).filter((s) => !pendingTermDeletes.has(s.id));
+      writeCachedJSON('ag_cached_terminals', { shells, sessions, ts: Date.now() });
+      if (favData && Array.isArray(favData.favorites)) {
+        favorites = favData.favorites.filter((f) => !pendingFavDeletes.has(f.id));
+        state.termFavorites = favorites;
+        writeCachedJSON('ag_cached_term_favorites', favorites);
+      }
+      if (activeId && !sessions.some((s) => s.id === activeId)) {
+        activeId = sessions.length ? sessions[0].id : null;
+        if (!activeId) showLauncher = true;
+      } else if (!activeId && sessions.length && isInitial) {
+        activeId = sessions[0].id;
+        showLauncher = false;
+      }
+      if (!showLauncher && activeId && streamConnectedId !== activeId) {
+        selectSession(activeId);
+      } else {
+        renderWorkspace();
+      }
+    } catch (e) {
+      cancelSkel();
+      if (isInitial && !shells.length && !sessions.length) {
+        dlg.close();
+        handleErr(e);
+      }
+    }
+  }
+
+  dlg.addEventListener('cancel', (e) => {
+    const ae = document.activeElement;
+    if (ae && ae.closest && ae.closest('.xterm')) e.preventDefault();
+  });
+
+  const onTermRevalidate = () => { if (dlg.open) revalidateTerminals(false); };
+  const onPageHideFlush = () => flushPendingDeletes(true);
+  window.addEventListener('focus', onTermRevalidate);
+  window.addEventListener('online', onTermRevalidate);
+  window.addEventListener('pagehide', onPageHideFlush);
+  dlg.addEventListener('close', () => {
+    window.removeEventListener('focus', onTermRevalidate);
+    window.removeEventListener('online', onTermRevalidate);
+    window.removeEventListener('pagehide', onPageHideFlush);
+    flushPendingDeletes(false);
+    abortStream();
+    disposeXterm();
+    if (state.termViewer && state.termViewer.dlg === dlg) state.termViewer = null;
+  });
+
+  if (shells.length || sessions.length) {
+    if (activeId && !showLauncher) {
+      renderWorkspace();
+    } else {
+      renderWorkspace();
+    }
+  }
+  revalidateTerminals(true);
+}
+
+async function openSubagentsMap(focusNodeId = null) {
+  const subUtil = window.SubagentsUtil || (typeof SubagentsUtil !== 'undefined' ? SubagentsUtil : null);
+  if (!subUtil) return toast('Subagents map utility unavailable');
+
+  const dlg = openViewer('Subagents map');
+  const body = $('.viewer-body', dlg);
+  body.classList.add('submap-viewer');
+
+  const gest = window.Gestures || (typeof Gestures !== 'undefined' ? Gestures : null);
+  let viewMode = window.innerWidth >= 700 ? 'map' : 'tree';
+  let statusFilter = 'all';
+  let selectedId = focusNodeId || null;
+  let inspectorOpen = window.innerWidth >= 860 || !!focusNodeId;
+  let targetChat = (cur && cur.chat) ? cur.chat : null;
+  const cachedSubagents = readCachedJSON('ag_cached_subagents', []);
+  let allChatsList = Array.isArray(cachedSubagents) ? cachedSubagents : [];
+  let zoom = 1;
+  let panX = 24;
+  let panY = 24;
+  let needsAutoFit = true;
+
+  const panXSpring = (gest && gest.createSpring)
+    ? gest.createSpring(panX, { stiffness: 340, damping: 30, onUpdate: (v) => { panX = v; applyTransform(); } })
+    : null;
+  const panYSpring = (gest && gest.createSpring)
+    ? gest.createSpring(panY, { stiffness: 340, damping: 30, onUpdate: (v) => { panY = v; applyTransform(); } })
+    : null;
+  const zoomSpring = (gest && gest.createSpring)
+    ? gest.createSpring(zoom, { stiffness: 340, damping: 30, precision: 0.002, onUpdate: (v) => { zoom = v; applyTransform(); } })
+    : null;
+
+  function setCanvasTransform(nextX, nextY, nextZ, animate = true) {
+    if (animate && panXSpring && panYSpring && zoomSpring) {
+      panXSpring.setTarget(nextX);
+      panYSpring.setTarget(nextY);
+      zoomSpring.setTarget(nextZ);
+    } else {
+      panX = nextX;
+      panY = nextY;
+      zoom = nextZ;
+      if (panXSpring) panXSpring.snap(nextX);
+      if (panYSpring) panYSpring.snap(nextY);
+      if (zoomSpring) zoomSpring.snap(nextZ);
+      applyTransform();
+    }
+  }
+
+  function submapSkeletonHtml(mode) {
+    if (mode === 'tree') {
+      const rows = Array.from({ length: 4 }, (_, idx) => `
+        <div class="submap-tree-row is-skeleton" style="--tree-depth:${idx === 0 ? 0 : 1}" aria-hidden="true">
+          <span class="skel-block" style="width:10px;height:10px;border-radius:50%"></span>
+          <div class="submap-tree-info">
+            <span class="skel-block" style="width:45%;height:15px"></span>
+            <span class="skel-block" style="width:65%;height:12px;margin-top:6px"></span>
+          </div>
+        </div>`).join('');
+      return `<div class="submap-tree">${rows}</div>`;
+    }
+    return `<div class="submap-canvas-wrap" aria-hidden="true">
+      <div class="submap-node is-skeleton" style="left:60px;top:36px;width:224px;height:96px">
+        <div class="skel-block" style="width:50%;height:12px"></div>
+        <div class="skel-block" style="width:80%;height:16px"></div>
+        <div class="skel-block" style="width:40%;height:12px"></div>
+      </div>
+      <div class="submap-node is-skeleton" style="left:60px;top:196px;width:224px;height:96px">
+        <div class="skel-block" style="width:50%;height:12px"></div>
+        <div class="skel-block" style="width:74%;height:16px"></div>
+        <div class="skel-block" style="width:36%;height:12px"></div>
+      </div>
+    </div>`;
+  }
+
+  function submapInspectorSkeletonHtml() {
+    return `<div class="submap-insp-head is-skeleton" aria-hidden="true">
+      <div style="flex:1">
+        <div class="skel-block" style="width:55%;height:18px"></div>
+        <div class="skel-block" style="width:70%;height:14px;margin-top:8px"></div>
+      </div>
+    </div>`;
+  }
+
+  async function revalidateSubagents(isInitial = false) {
+    const vp = $('#submap-viewport', dlg);
+    const insp = $('#submap-inspector', dlg);
+    const cancelVp = (!targetChat && vp) ? scheduleDelayedSkeleton(vp, () => submapSkeletonHtml(viewMode), 300) : () => {};
+    const cancelInsp = (!targetChat && insp) ? scheduleDelayedSkeleton(insp, submapInspectorSkeletonHtml, 300) : () => {};
+    try {
+      const res = await getJSON('/subagents');
+      if (!dlg.open) {
+        cancelVp(); cancelInsp();
+        return;
+      }
+      allChatsList = Array.isArray(res.chats) ? res.chats : [];
+      writeCachedJSON('ag_cached_subagents', allChatsList);
+      renderChatSwitcher();
+
+      if (!targetChat && allChatsList.length) {
+        targetChat = await getJSON('/chats/' + encodeURIComponent(allChatsList[0].chat_id));
+        if (state.subagentsViewer) state.subagentsViewer.chatId = targetChat.id;
+        needsAutoFit = true;
+      } else if (targetChat && (!cur || !cur.chat || cur.chat.id !== targetChat.id) && !isInitial) {
+        targetChat = await getJSON('/chats/' + encodeURIComponent(targetChat.id));
+      }
+      cancelVp(); cancelInsp();
+      renderChatSwitcher();
+      renderBody();
+    } catch (e) {
+      cancelVp(); cancelInsp();
+      if (isInitial && !targetChat && !allChatsList.length) handleErr(e);
+    }
+  }
+
+  const onSubmapRevalidate = () => { if (dlg.open) revalidateSubagents(false); };
+  window.addEventListener('focus', onSubmapRevalidate);
+  window.addEventListener('online', onSubmapRevalidate);
+  dlg.addEventListener('close', () => {
+    window.removeEventListener('focus', onSubmapRevalidate);
+    window.removeEventListener('online', onSubmapRevalidate);
+    if (panXSpring) panXSpring.stop();
+    if (panYSpring) panYSpring.stop();
+    if (zoomSpring) zoomSpring.stop();
+    if (state.subagentsViewer && state.subagentsViewer.dlg === dlg) {
+      state.subagentsViewer = null;
+    }
+  });
+
+  function currentGraph() {
+    if (!targetChat) return null;
+    const liveEvs = (cur && cur.chat && cur.chat.id === targetChat.id && cur.live) ? cur.live.events : null;
+    const baseChat = (cur && cur.chat && cur.chat.id === targetChat.id) ? cur.chat : targetChat;
+    return subUtil.buildSubagentGraph(baseChat, liveEvs);
+  }
+
+  function renderChatSwitcher() {
+    const sel = $('#submap-chat-sel', dlg);
+    if (!sel) return;
+    const items = [...allChatsList];
+    if (targetChat && !items.some((x) => x.chat_id === targetChat.id)) {
+      items.unshift({ chat_id: targetChat.id, title: targetChat.title, provider: targetChat.provider, total: 0 });
+    }
+    if (!items.length) {
+      sel.hidden = true;
+      return;
+    }
+    sel.hidden = false;
+    sel.innerHTML = items.map((c) => `<option value="${esc(c.chat_id)}"${targetChat && c.chat_id === targetChat.id ? ' selected' : ''}>${esc(c.title || 'Chat')} (${c.total ?? 0})</option>`).join('');
+  }
+
+  function statusLabel(st) {
+    if (st === 'running') return 'Running';
+    if (st === 'error') return 'Error';
+    if (st === 'killed') return 'Killed';
+    if (st === 'stopped') return 'Stopped';
+    return 'Done';
+  }
+
+  function renderInspector(graph) {
+    const panel = $('#submap-inspector', dlg);
+    const reopenBtn = $('#btn-submap-reopen-insp', dlg);
+    if (!panel || !graph) return;
+    panel.classList.toggle('is-mobile-open', !!inspectorOpen);
+    if (reopenBtn) reopenBtn.hidden = !!inspectorOpen;
+
+    const node = (selectedId && graph.nodeById[selectedId]) || graph.root;
+    if (!node) {
+      panel.innerHTML = '<div class="grab submap-insp-grab" aria-hidden="true"></div><div class="submap-insp-empty">Select a node to inspect tools and output.</div>';
+      return;
+    }
+    selectedId = node.id;
+
+    const toolsHtml = (node.tools || []).map((t) => {
+      const st = !t.result ? '<span class="st"><span class="spin"></span></span>'
+        : t.result.is_error ? `<span class="st err">${icon('x')}</span>` : `<span class="st">${icon('check')}</span>`;
+      const pre = (t.result && t.result.text) ? `<pre>${esc(t.result.text)}</pre>` : '';
+      return `<details class="tool submap-tool"><summary><span class="ic">${icon('term')}</span><span class="name">${esc(t.name)}</span><span class="arg">${esc(t.arg)}</span>${st}</summary>${pre}</details>`;
+    }).join('');
+
+    const msgsHtml = (node.messages || []).length
+      ? `<div class="submap-insp-sec"><h4>Messages (${node.messages.length})</h4>${node.messages.map((m) => `<div class="submap-msg-item"><b>From ${esc((graph.nodeById[m.from] && graph.nodeById[m.from].name) || m.from)}:</b> ${esc(m.text)}</div>`).join('')}</div>`
+      : '';
+
+    const promptHtml = node.prompt
+      ? `<div class="submap-insp-sec"><div class="submap-sec-head"><h4>Prompt</h4><button type="button" class="btn-sm" id="btn-submap-copy-prompt">Copy</button></div><pre class="submap-pre">${esc(node.prompt)}</pre></div>`
+      : '';
+
+    const outHtml = node.output
+      ? `<div class="submap-insp-sec"><div class="submap-sec-head"><h4>Output</h4><button type="button" class="btn-sm" id="btn-submap-copy-out">Copy</button></div><pre class="submap-pre">${esc(node.output)}</pre></div>`
+      : '';
+
+    const metaBits = [
+      `<span class="submap-status-pill status-${esc(node.status)}">${esc(statusLabel(node.status))}</span>`,
+      node.type ? `<span class="submap-meta-pill">${esc(node.type)}</span>` : '',
+      node.model ? `<span class="submap-meta-pill">${esc(node.model)}</span>` : '',
+      node.isolation ? `<span class="submap-meta-pill">${esc(node.isolation)}</span>` : '',
+    ].filter(Boolean).join('');
+
+    panel.innerHTML = `
+      <div class="grab submap-insp-grab" aria-hidden="true"></div>
+      <div class="submap-insp-head">
+        <div>
+          <h3>${esc(node.name)}</h3>
+          <div class="submap-insp-pills">${metaBits}</div>
+        </div>
+        <button type="button" class="icon-btn submap-insp-close" id="btn-submap-insp-close" aria-label="Close inspector">${icon('x')}</button>
+      </div>
+      <div class="submap-insp-body">
+        ${promptHtml}
+        <div class="submap-insp-sec">
+          <h4>Tool calls (${(node.tools || []).length})</h4>
+          ${toolsHtml || '<p class="empty-sub">No tool calls recorded.</p>'}
+        </div>
+        ${msgsHtml}
+        ${outHtml}
+      </div>`;
+
+    const cpPrompt = $('#btn-submap-copy-prompt', panel);
+    if (cpPrompt) cpPrompt.onclick = () => copyText(node.prompt, cpPrompt);
+    const cpOut = $('#btn-submap-copy-out', panel);
+    if (cpOut) cpOut.onclick = () => copyText(node.output, cpOut);
+    const clBtn = $('#btn-submap-insp-close', panel);
+    if (clBtn) {
+      clBtn.onclick = () => {
+        if (window.innerWidth < 860) {
+          inspectorOpen = false;
+          panel.classList.remove('is-mobile-open');
+          if (reopenBtn) reopenBtn.hidden = false;
+        } else {
+          selectedId = 'root';
+          withViewTransition(() => renderBody());
+        }
+      };
+    }
+
+    // Swipe-to-dismiss bottom sheet behavior on mobile inspector (< 860px)
+    let inspY0 = null;
+    let inspT0 = 0;
+    let inspLastY = 0;
+    let inspLastT = 0;
+    let inspVel = 0;
+    const inspSpring = (gest && gest.createSpring)
+      ? gest.createSpring(0, {
+          stiffness: 380,
+          damping: 32,
+          onUpdate: (y) => {
+            if (inspY0 === null) panel.style.transform = y > 0.5 ? `translateY(${y.toFixed(1)}px)` : '';
+          },
+          onRest: () => {
+            if (inspY0 === null) panel.style.transform = '';
+          },
+        })
+      : null;
+
+    const headEl = $('.submap-insp-head', panel);
+    const grabEl = $('.submap-insp-grab', panel);
+    const onInspDown = (e) => {
+      if (window.innerWidth >= 860) return;
+      if (e.target.closest('button')) return;
+      const curY = inspSpring ? inspSpring.getState().value : 0;
+      if (inspSpring) inspSpring.stop();
+      inspY0 = e.clientY - curY;
+      inspT0 = performance.now();
+      inspLastY = e.clientY;
+      inspLastT = inspT0;
+      inspVel = 0;
+      panel.setPointerCapture(e.pointerId);
+      panel.style.transition = 'none';
+    };
+    const onInspMove = (e) => {
+      if (inspY0 === null) return;
+      const now = performance.now();
+      inspVel = (e.clientY - inspLastY) / Math.max(1, now - inspLastT);
+      inspLastY = e.clientY;
+      inspLastT = now;
+      const dy = Math.max(0, e.clientY - inspY0);
+      if (inspSpring) inspSpring.snap(dy);
+      panel.style.transform = dy > 0 ? `translateY(${dy}px)` : '';
+    };
+    const onInspEnd = (e) => {
+      if (inspY0 === null) return;
+      const dy = Math.max(0, e.clientY - inspY0);
+      const dt = Math.max(1, performance.now() - inspT0);
+      const velocity = Math.max(dy / dt, inspVel);
+      inspY0 = null;
+      panel.style.transition = '';
+      if (dy > 70 || (velocity >= 0.45 && dy > 16)) {
+        if (inspSpring) inspSpring.stop();
+        panel.style.transform = '';
+        inspectorOpen = false;
+        panel.classList.remove('is-mobile-open');
+        if (reopenBtn) reopenBtn.hidden = false;
+      } else if (inspSpring) {
+        inspSpring.setTarget(0);
+      } else {
+        panel.style.transform = '';
+      }
+    };
+    if (grabEl) grabEl.onpointerdown = onInspDown;
+    if (headEl) headEl.onpointerdown = onInspDown;
+    panel.onpointermove = onInspMove;
+    panel.onpointerup = onInspEnd;
+    panel.onpointercancel = onInspEnd;
+  }
+
+  function applyTransform() {
+    const stage = $('#submap-stage', dlg);
+    if (stage) {
+      stage.style.transform = `translate(${panX}px, ${panY}px) scale(${zoom})`;
+    }
+    const pct = $('#submap-zoom-pct', dlg);
+    if (pct) pct.textContent = `${Math.round(zoom * 100)}%`;
+  }
+
+  function fitLayout(layout, animate = true) {
+    const wrap = $('#submap-canvas-wrap', dlg);
+    if (!wrap || !layout) return;
+    const rect = wrap.getBoundingClientRect();
+    const availW = Math.max(240, rect.width - 32);
+    const availH = Math.max(200, rect.height - 32);
+    const nextZoom = Math.max(0.45, Math.min(1.05, Math.min(availW / layout.width, availH / layout.height)));
+    const nextPanX = Math.max(12, Math.round((rect.width - layout.width * nextZoom) / 2));
+    const nextPanY = 20;
+    setCanvasTransform(nextPanX, nextPanY, nextZoom, animate);
+  }
+
+  function renderTreeRows(graph, parentId, depth, out) {
+    const children = graph.nodes.filter((n) => !n.isRoot && n.parentId === parentId);
+    for (const n of children) {
+      const matches = statusFilter === 'all'
+        || (statusFilter === 'error' ? (n.status === 'error' || n.status === 'killed' || n.status === 'stopped') : n.status === statusFilter);
+      if (matches) {
+        out.push(`<button type="button" class="submap-tree-row${selectedId === n.id ? ' is-selected' : ''} status-${esc(n.status)}" style="--tree-depth:${depth}" data-pick-node="${esc(n.id)}">
+          <span class="submap-node-dot status-${esc(n.status)}"></span>
+          <div class="submap-tree-info">
+            <span class="submap-tree-name">${esc(n.name)}</span>
+            <span class="submap-tree-meta">${esc(n.type)}${n.model ? ' · ' + esc(n.model) : ''} · ${n.toolCount} tool${n.toolCount === 1 ? '' : 's'}</span>
+          </div>
+          <span class="submap-status-pill status-${esc(n.status)}">${esc(statusLabel(n.status))}</span>
+        </button>`);
+      }
+      renderTreeRows(graph, n.id, depth + 1, out);
+    }
+  }
+
+  function renderBody() {
+    const graph = currentGraph();
+    const sub = $('#submap-subtitle', dlg);
+    const stageHost = $('#submap-viewport', dlg);
+    if (!stageHost) return;
+
+    if (!graph) {
+      if (sub) sub.textContent = 'No subagents spawned yet';
+      stageHost.innerHTML = `<div class="empty">${icon('network')}<b>No subagents found</b><p class="empty-sub">Start an agent chat that delegates work to subagents or a swarm, then open this map.</p></div>`;
+      return;
+    }
+
+    const s = graph.stats;
+    if (sub) {
+      sub.textContent = `${s.totalSubagents} subagent${s.totalSubagents === 1 ? '' : 's'} · ${s.runningCount} running · ${s.totalTools} tools`;
+    }
+
+    if (viewMode === 'tree') {
+      const rows = [
+        `<button type="button" class="submap-tree-row${selectedId === 'root' || !selectedId ? ' is-selected' : ''} status-${esc(graph.root.status)}" style="--tree-depth:0" data-pick-node="root">
+          <span class="submap-node-dot status-${esc(graph.root.status)}"></span>
+          <div class="submap-tree-info">
+            <span class="submap-tree-name">${esc(graph.root.name)}</span>
+            <span class="submap-tree-meta">Coordinator · ${esc(graph.root.type)} · ${graph.root.toolCount} direct tools</span>
+          </div>
+          <span class="submap-status-pill status-${esc(graph.root.status)}">${esc(statusLabel(graph.root.status))}</span>
+        </button>`,
+      ];
+      renderTreeRows(graph, 'root', 1, rows);
+      stageHost.innerHTML = `<div class="submap-tree">${rows.join('')}${s.totalSubagents === 0 ? '<p class="empty-sub submap-empty-hint">This chat has not spawned any subagents yet.</p>' : ''}</div>`;
+    } else {
+      const layout = subUtil.layoutSubagentGraph(graph, { statusFilter });
+      const edgesSvg = layout.edges.map((e) => {
+        const cls = ['submap-edge', e.kind, e.running ? 'running' : ''].filter(Boolean).join(' ');
+        return `<path class="${cls}" d="${e.path}"/>`;
+      }).join('');
+      const nodesHtml = layout.nodes.map((n) => {
+        const isSel = selectedId === n.id || (!selectedId && n.isRoot);
+        return `<button type="button" class="submap-node status-${esc(n.status)}${n.isRoot ? ' is-root' : ''}${isSel ? ' is-selected' : ''}" data-pick-node="${esc(n.id)}" style="left:${n.x}px;top:${n.y}px;width:${n.w}px;height:${n.h}px">
+          <div class="submap-node-top">
+            <span class="submap-node-dot status-${esc(n.status)}"></span>
+            <span class="submap-node-type">${esc(n.isRoot ? 'Coordinator' : n.type)}</span>
+            <span class="submap-node-tools">${n.toolCount}t</span>
+          </div>
+          <div class="submap-node-title">${esc(n.name)}</div>
+          <div class="submap-node-foot">
+            <span>${esc(statusLabel(n.status))}</span>
+            ${n.model ? `<span>${esc(n.model)}</span>` : ''}
+          </div>
+        </button>`;
+      }).join('');
+
+      stageHost.innerHTML = `
+        <div class="submap-canvas-wrap" id="submap-canvas-wrap">
+          <div class="submap-stage" id="submap-stage" style="width:${layout.width}px;height:${layout.height}px">
+            <svg class="submap-edges" width="${layout.width}" height="${layout.height}" viewBox="0 0 ${layout.width} ${layout.height}">${edgesSvg}</svg>
+            ${nodesHtml}
+          </div>
+          <div class="submap-zoom-controls">
+            <button type="button" class="btn-sm" id="btn-submap-zout" aria-label="Zoom out" title="Zoom out (-)">-</button>
+            <span class="submap-zoom-pct" id="submap-zoom-pct">${Math.round(zoom * 100)}%</span>
+            <button type="button" class="btn-sm" id="btn-submap-fit" title="Fit to screen (F)">Fit <kbd class="kbd-hint">F</kbd></button>
+            <button type="button" class="btn-sm" id="btn-submap-zin" aria-label="Zoom in" title="Zoom in (+)">+</button>
+          </div>
+        </div>`;
+
+      const wrap = $('#submap-canvas-wrap', stageHost);
+      let drag = null;
+      wrap.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('.submap-node, .submap-zoom-controls')) return;
+        setCanvasTransform(panX, panY, zoom, false);
+        drag = { x: e.clientX, y: e.clientY, px: panX, py: panY };
+        wrap.setPointerCapture(e.pointerId);
+      });
+      wrap.addEventListener('pointermove', (e) => {
+        if (!drag) return;
+        setCanvasTransform(drag.px + (e.clientX - drag.x), drag.py + (e.clientY - drag.y), zoom, false);
+      });
+      const endDrag = () => { drag = null; };
+      wrap.addEventListener('pointerup', endDrag);
+      wrap.addEventListener('pointercancel', endDrag);
+      wrap.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.1 : 0.9;
+        const nextZ = Math.max(0.35, Math.min(1.8, zoom * factor));
+        setCanvasTransform(panX, panY, nextZ, false);
+      }, { passive: false });
+
+      $('#btn-submap-zin', wrap).onclick = () => setCanvasTransform(panX, panY, Math.min(1.8, zoom * 1.18), true);
+      $('#btn-submap-zout', wrap).onclick = () => setCanvasTransform(panX, panY, Math.max(0.35, zoom / 1.18), true);
+      $('#btn-submap-fit', wrap).onclick = () => fitLayout(layout, true);
+
+      if (needsAutoFit) {
+        needsAutoFit = false;
+        requestAnimationFrame(() => fitLayout(layout, false));
+      } else {
+        applyTransform();
+      }
+    }
+
+    $$('[data-pick-node]', stageHost).forEach((btn) => {
+      btn.onclick = () => {
+        selectedId = btn.dataset.pickNode;
+        inspectorOpen = true;
+        withViewTransition(() => renderBody());
+      };
+    });
+
+    renderInspector(graph);
+  }
+
+  body.innerHTML = `
+    <header class="bar viewer-bar submap-bar">
+      <button type="button" class="icon-btn" id="btn-submap-back" aria-label="Close subagents map">${icon('back')}</button>
+      <div class="titles">
+        <h2>Subagents map</h2>
+        <span class="sub" id="submap-subtitle">Loading…</span>
+      </div>
+      <select class="submap-chat-sel" id="submap-chat-sel" aria-label="Select chat" hidden></select>
+      <div class="submap-mode-toggle" role="tablist">
+        <button type="button" class="btn-sm${viewMode === 'map' ? ' is-active' : ''}" data-submap-mode="map" title="Map view (1)">Map <kbd class="kbd-hint">1</kbd></button>
+        <button type="button" class="btn-sm${viewMode === 'tree' ? ' is-active' : ''}" data-submap-mode="tree" title="Tree view (2)">Tree <kbd class="kbd-hint">2</kbd></button>
+      </div>
+      <button type="button" class="btn-sm submap-cmdk-btn" id="btn-submap-cmdk" title="Command menu (${esc(fmtKey('Mod+K'))})"><kbd class="kbd-hint">${esc(fmtKey('Mod+K'))}</kbd></button>
+    </header>
+    <div class="submap-filters">
+      <button type="button" class="submap-filter is-active" data-submap-filter="all">All</button>
+      <button type="button" class="submap-filter" data-submap-filter="running">Running</button>
+      <button type="button" class="submap-filter" data-submap-filter="done">Done</button>
+      <button type="button" class="submap-filter" data-submap-filter="error">Errors</button>
+      <button type="button" class="submap-filter submap-reopen-insp" id="btn-submap-reopen-insp"${inspectorOpen ? ' hidden' : ''}>Inspector</button>
+    </div>
+    <div class="submap-body">
+      <div class="submap-viewport" id="submap-viewport"></div>
+      <aside class="submap-inspector" id="submap-inspector" aria-label="Subagent inspector"></aside>
+    </div>`;
+
+  $('#btn-submap-back', dlg).onclick = () => dlg.close();
+  const chatSel = $('#submap-chat-sel', dlg);
+  if (chatSel) {
+    chatSel.onchange = async () => {
+      const vp = $('#submap-viewport', dlg);
+      const insp = $('#submap-inspector', dlg);
+      const cancelVp = vp ? scheduleDelayedSkeleton(vp, () => submapSkeletonHtml(viewMode), 300) : () => {};
+      const cancelInsp = insp ? scheduleDelayedSkeleton(insp, submapInspectorSkeletonHtml, 300) : () => {};
+      try {
+        targetChat = await getJSON('/chats/' + encodeURIComponent(chatSel.value));
+        cancelVp(); cancelInsp();
+        selectedId = null;
+        needsAutoFit = true;
+        if (state.subagentsViewer) state.subagentsViewer.chatId = targetChat.id;
+        renderBody();
+      } catch (e) {
+        cancelVp(); cancelInsp();
+        handleErr(e);
+      }
+    };
+  }
+
+  $$('[data-submap-mode]', dlg).forEach((btn) => {
+    btn.onclick = () => {
+      viewMode = btn.dataset.submapMode;
+      $$('[data-submap-mode]', dlg).forEach((b) => b.classList.toggle('is-active', b === btn));
+      needsAutoFit = viewMode === 'map';
+      withViewTransition(() => renderBody());
+    };
+  });
+
+  $$('[data-submap-filter]:not(#btn-submap-reopen-insp)', dlg).forEach((btn) => {
+    btn.onclick = () => {
+      statusFilter = btn.dataset.submapFilter;
+      $$('[data-submap-filter]:not(#btn-submap-reopen-insp)', dlg).forEach((b) => b.classList.toggle('is-active', b === btn));
+      needsAutoFit = viewMode === 'map';
+      withViewTransition(() => renderBody());
+    };
+  });
+
+  const reopenInspBtn = $('#btn-submap-reopen-insp', dlg);
+  if (reopenInspBtn) {
+    reopenInspBtn.onclick = () => {
+      inspectorOpen = true;
+      const panel = $('#submap-inspector', dlg);
+      if (panel) panel.classList.add('is-mobile-open');
+      reopenInspBtn.hidden = true;
+    };
+  }
+
+  state.subagentsViewer = {
+    dlg,
+    chatId: targetChat ? targetChat.id : '',
+    refresh: () => renderBody(),
+    setMode: (mode) => {
+      if (mode !== 'map' && mode !== 'tree') return;
+      viewMode = mode;
+      $$('[data-submap-mode]', dlg).forEach((b) => b.classList.toggle('is-active', b.dataset.submapMode === mode));
+      needsAutoFit = viewMode === 'map';
+      withViewTransition(() => renderBody());
+    },
+    setFilter: (f) => {
+      statusFilter = f;
+      $$('[data-submap-filter]:not(#btn-submap-reopen-insp)', dlg).forEach((b) => b.classList.toggle('is-active', b.dataset.submapFilter === f));
+      needsAutoFit = viewMode === 'map';
+      withViewTransition(() => renderBody());
+    },
+    fit: () => {
+      const g = currentGraph();
+      if (g && viewMode === 'map') fitLayout(subUtil.layoutSubagentGraph(g, { statusFilter }), true);
+    },
+    zoomIn: () => setCanvasTransform(panX, panY, Math.min(1.8, zoom * 1.18), true),
+    zoomOut: () => setCanvasTransform(panX, panY, Math.max(0.35, zoom / 1.18), true),
+    selectNode: (id) => { selectedId = id; inspectorOpen = true; withViewTransition(() => renderBody()); },
+    getGraph: () => currentGraph(),
+  };
+
+  const subCmdk = $('#btn-submap-cmdk', dlg);
+  if (subCmdk) subCmdk.onclick = () => openCommandMenu();
+
+  renderChatSwitcher();
+  if (targetChat) {
+    renderBody();
+  }
+  revalidateSubagents(true);
+}
+
 /* ===================== routing ===================== */
 async function route() {
   if (!token) return showLogin();
@@ -6464,15 +9355,50 @@ async function route() {
     } catch {}
   }
   const mc = location.hash.match(/^#\/c\/([0-9a-f]{32})(?:\?(.*))?$/);
-  if (mc) {
-    shell.dataset.view = 'chat';
-    const params = new URLSearchParams(mc[2] || '');
-    await openChat(mc[1], params.get('approval'));
-  } else {
+  const nextId = mc ? mc[1] : null;
+  const prevId = cur && cur.chat ? cur.chat.id : null;
+  const swap = () => {
+    if (mc) {
+      shell.dataset.view = 'chat';
+      const params = new URLSearchParams(mc[2] || '');
+      return openChat(mc[1], params.get('approval'));
+    }
     shell.dataset.view = 'list';
     teardownChat();
     showEmptyPane();
     renderList();
+    return null;
+  };
+  // Moving between the list and a chat (or between chats) cross-fades, and the chat's title moves from its row in
+  // the list to the header (and back). Skipped on first load and with reduced motion (see withViewTransition).
+  const moving = state.routedOnce && (nextId ? nextId !== prevId : !!prevId);
+  state.routedOnce = true;
+  if (!moving || typeof document.startViewTransition !== 'function' || prefersReducedMotion()) {
+    await swap();
+  } else {
+    const rowTitle = (id) => {
+      const el = id && document.querySelector(`.chat-item[data-chat-id="${CSS.escape(id)}"] .title`);
+      return el && el.getClientRects().length ? el : null;
+    };
+    const fromEl = nextId ? rowTitle(nextId) : $('#title');
+    let toEl = null;
+    if (fromEl) fromEl.style.viewTransitionName = 'chat-title';
+    let opened = null;
+    const vt = withViewTransition(() => {
+      if (fromEl) fromEl.style.viewTransitionName = '';
+      opened = swap();
+      toEl = nextId ? $('#title') : rowTitle(prevId);
+      if (fromEl && toEl) toEl.style.viewTransitionName = 'chat-title';
+    });
+    const clearNames = () => {
+      if (fromEl) fromEl.style.viewTransitionName = '';
+      if (toEl) toEl.style.viewTransitionName = '';
+    };
+    if (vt && vt.updateCallbackDone) {
+      vt.finished.then(clearNames, clearNames);
+      await vt.updateCallbackDone.catch(() => {});
+    }
+    await opened;
   }
   refreshList();
 }
@@ -6487,22 +9413,347 @@ document.addEventListener('click', (e) => {
   }
 });
 
-window.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
-    const active = document.activeElement;
-    if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
+function openCommandMenu() {
+  const existing = $('#cmdk-dialog');
+  if (existing) {
+    existing.close();
+    return;
+  }
+  const tUtil = window.TerminalUtil || (typeof TerminalUtil !== 'undefined' ? TerminalUtil : null);
+  const originEl = document.activeElement;
+
+  const items = [];
+  const tv = state.termViewer && state.termViewer.dlg && state.termViewer.dlg.open ? state.termViewer : null;
+  const sv = state.subagentsViewer && state.subagentsViewer.dlg && state.subagentsViewer.dlg.open ? state.subagentsViewer : null;
+
+  if (tv) {
+    const ctx = tv.getContext();
+    items.push(
+      { group: 'Terminal', label: 'New terminal session', icon: 'plus', keywords: 'powershell shell spawn', run: () => tv.showLauncher() },
+      { group: 'Terminal', label: 'Manage favorite commands', icon: 'star', shortcut: 'Mod+Shift+F', keywords: 'favorites presets', run: () => tv.openFavorites() },
+      { group: 'Terminal', label: 'Clear terminal output', icon: 'trash', shortcut: 'Ctrl+L', keywords: 'cls clear screen', run: () => tv.clearActive() },
+      { group: 'Terminal', label: 'Send interrupt (Ctrl+C)', icon: 'zap', keywords: 'sigint stop cancel', run: () => tv.interruptActive() },
+      { group: 'Terminal', label: 'Rename active terminal tab', icon: 'edit', keywords: 'title tab', run: () => tv.renameActive() },
+      { group: 'Terminal', label: 'Restart active terminal', icon: 'play', keywords: 'rerun reboot', run: () => tv.restartActive() },
+    );
+    for (const sess of (ctx.sessions || [])) {
+      items.push({
+        group: 'Terminal Tabs',
+        label: `Switch to ${sess.title || sess.label}`,
+        subtitle: `${sess.shell} · ${sess.project}`,
+        icon: 'term',
+        keywords: `${sess.shell} ${sess.project} tab`,
+        run: () => tv.selectSession(sess.id),
+      });
+    }
+    for (const fav of (ctx.favorites || [])) {
+      items.push({
+        group: 'Favorite Commands',
+        label: `Run: ${fav.label}`,
+        subtitle: fav.command,
+        icon: 'star',
+        keywords: `favorite command ${fav.command} ${fav.shell || ''}`,
+        run: () => tv.runFavorite(fav),
+      });
+    }
+  }
+
+  if (sv) {
+    items.push(
+      { group: 'Subagents Map', label: 'Switch to Map view', icon: 'network', shortcut: '1', keywords: 'graph canvas', run: () => sv.setMode('map') },
+      { group: 'Subagents Map', label: 'Switch to Tree view', icon: 'outline', shortcut: '2', keywords: 'list hierarchy', run: () => sv.setMode('tree') },
+      { group: 'Subagents Map', label: 'Fit graph to screen', icon: 'grid', shortcut: 'F', keywords: 'center reset zoom', run: () => sv.fit() },
+      { group: 'Subagents Map', label: 'Zoom in', icon: 'plus', shortcut: '+', keywords: 'magnify', run: () => sv.zoomIn() },
+      { group: 'Subagents Map', label: 'Zoom out', icon: 'back', shortcut: '-', keywords: 'shrink', run: () => sv.zoomOut() },
+      { group: 'Subagents Map', label: 'Filter: All subagents', icon: 'network', keywords: 'status', run: () => sv.setFilter('all') },
+      { group: 'Subagents Map', label: 'Filter: Running only', icon: 'play', keywords: 'active status', run: () => sv.setFilter('running') },
+      { group: 'Subagents Map', label: 'Filter: Errors & stopped', icon: 'warn', keywords: 'failed status', run: () => sv.setFilter('error') },
+    );
+    const graph = sv.getGraph();
+    if (graph && Array.isArray(graph.nodes)) {
+      for (const n of graph.nodes) {
+        items.push({
+          group: 'Subagent Nodes',
+          label: `Inspect: ${n.name}`,
+          subtitle: `${n.isRoot ? 'Coordinator' : n.type} · ${n.status} · ${n.toolCount} tools`,
+          icon: 'network',
+          keywords: `${n.type} ${n.model || ''} ${n.status}`,
+          run: () => sv.selectNode(n.id),
+        });
+      }
+    }
+  }
+
+  if (!tv && (!state.info || state.info.terminals !== false)) {
+    items.push({ group: 'Navigation', label: 'Open Terminals (PowerShell & shells)', icon: 'term', shortcut: 'Mod+Shift+T', keywords: 'powershell cmd bash repl', run: () => openTerminals() });
+    const knownFavs = (state.termFavorites && state.termFavorites.length)
+      ? state.termFavorites
+      : readCachedJSON('ag_cached_term_favorites', []);
+    for (const fav of knownFavs.slice(0, 12)) {
+      items.push({
+        group: 'Favorite Commands',
+        label: `Terminal favorite: ${fav.label}`,
+        subtitle: fav.command,
+        icon: 'star',
+        keywords: `powershell terminal ${fav.command}`,
+        run: async () => {
+          await openTerminals(fav.project || '');
+          if (state.termViewer && state.termViewer.runFavorite) {
+            state.termViewer.runFavorite(fav);
+          }
+        },
+      });
+    }
+  }
+  if (!sv) {
+    items.push({ group: 'Navigation', label: 'Open Subagents map', icon: 'network', shortcut: 'Mod+Shift+M', keywords: 'swarm tree graph', run: () => openSubagentsMap() });
+  }
+  items.push(
+    { group: 'Actions', label: 'New chat', icon: 'plus', keywords: 'create agent conversation', run: () => openNewChat() },
+    { group: 'Actions', label: 'Usage limits', icon: 'gauge', keywords: 'quota claude codex', run: () => openLimits() },
+    { group: 'Actions', label: 'Toggle sidebar', icon: 'sidebar', shortcut: 'Mod+B', keywords: 'collapse expand', run: () => toggleSidebar() },
+  );
+  if (state.info && state.info.file_viewer !== false && state.info.projects && state.info.projects.length) {
+    items.push({ group: 'Navigation', label: 'Browse project files', icon: 'folder', keywords: 'files explorer', run: () => openProjectFilesPicker() });
+  }
+  const closeViewers = () => {
+    if (tv) tv.dlg.close();
+    if (sv) sv.dlg.close();
+  };
+  if (cur && cur.chat && !tv && !sv) {
+    const c = cur.chat;
+    items.push(
+      { group: 'This chat', label: 'Rename chat', icon: 'edit', keywords: 'title name', run: () => renameChat() },
+      { group: 'This chat', label: c.pinned ? 'Unpin chat' : 'Pin chat', icon: 'pin', keywords: 'favorite top', run: () => togglePin() },
+      { group: 'This chat', label: 'Change model', icon: 'chev', keywords: 'model opus sonnet gpt', run: () => openModelPicker() },
+      { group: 'This chat', label: 'Changes', icon: 'diff', keywords: 'git diff uncommitted', run: () => openChanges() },
+      { group: 'This chat', label: 'Export as Markdown', icon: 'download', keywords: 'save download md', run: () => exportChat() },
+    );
+    if (state.info && state.info.file_viewer) {
+      items.push({ group: 'This chat', label: 'Files in this project', icon: 'folder', keywords: 'browse explorer', run: () => openFiles() });
+    }
+    if ((state.quick[c.project] || []).length) {
+      items.push({ group: 'This chat', label: 'Quick commands', icon: 'term', keywords: 'run script', run: () => openQuickCommands() });
+    }
+    if (c.provider === 'claude' && c.session_id) {
+      items.push({ group: 'This chat', label: 'Continue on the computer', icon: 'term', keywords: 'desktop resume', run: () => openContinueDeskCmd() });
+    }
+    items.push({ group: 'This chat', label: 'Delete chat', icon: 'trash', keywords: 'remove', run: () => deleteChat() });
+  }
+  if (location.hash.startsWith('#/c/')) {
+    items.push({ group: 'Navigation', label: 'All chats', icon: 'back', keywords: 'home list back', run: () => { closeViewers(); location.hash = '#/'; } });
+  }
+  if (state.info && state.info.has_schedules) {
+    items.push({ group: 'Navigation', label: 'Schedules', icon: 'clock', keywords: 'cron scheduled jobs', run: () => openSchedules() });
+  }
+  if (!state.info || state.info.allow_open_folder !== false) {
+    items.push({ group: 'Settings', label: 'Open folder…', icon: 'folderPlus', keywords: 'project add', run: () => openFolderFromSidebar() });
+  }
+  const pushOn = LS.get('ag_push') === '1';
+  const enterOn = isEnterToSend();
+  items.push(
+    { group: 'Settings', label: 'Pair a device', icon: 'qr', keywords: 'qr phone link', run: () => openPair() },
+    { group: 'Settings', label: 'Devices', icon: 'phone', keywords: 'paired tokens revoke', run: () => openDevices() },
+    { group: 'Settings', label: 'App lock', icon: 'lock', keywords: 'passkey face id security', run: () => openAppLock() },
+    { group: 'Settings', label: pushOn ? 'Turn off notifications' : 'Turn on notifications', icon: 'bell', keywords: 'push alerts', run: () => (pushOn ? disablePush() : enablePush()) },
+    {
+      group: 'Settings',
+      label: `Enter sends: turn ${enterOn ? 'off' : 'on'}`,
+      icon: 'up',
+      keywords: 'keyboard composer return',
+      run: () => {
+        LS.set('ag_enter_to_send', enterOn ? '0' : '1');
+        updateComposerEnterHint();
+        toast(`Enter to send ${enterOn ? 'off' : 'on'}`);
+      },
+    },
+  );
+  if (state.info && state.info.cloud) {
+    items.push({ group: 'Settings', label: 'Cloud machine', icon: 'cloud', keywords: 'vm azure start stop', run: () => openCloud() });
+  }
+  // The newest chats show with an empty search; every chat is searchable by name, project or agent.
+  for (const [ci, c] of (state.chats || []).entries()) {
+    items.push({
+      searchOnly: ci >= 12,
+      group: ci >= 12 ? 'Chats' : 'Recent Chats',
+      label: c.title || 'Chat',
+      subtitle: `${providerLabel(c.provider)} · ${c.project}`,
+      icon: 'chat',
+      keywords: `${c.project} ${c.provider}`,
+      run: () => {
+        closeViewers();
+        location.hash = '#/c/' + c.id;
+      },
+    });
+  }
+
+  const dlg = document.createElement('dialog');
+  dlg.id = 'cmdk-dialog';
+  dlg.className = 'cmdk-dialog';
+  dlg.setAttribute('aria-label', 'Command menu');
+  dlg.innerHTML = `
+    <div class="cmdk-head">
+      ${icon('search')}
+      <input id="cmdk-input" type="search" placeholder="Type a command, favorite, node, or chat…" autocomplete="off" spellcheck="false" aria-autocomplete="list" aria-controls="cmdk-list">
+      <kbd class="kbd-hint">Esc</kbd>
+      <button type="button" class="icon-btn cmdk-close" data-close aria-label="Close command menu">${icon('x')}</button>
+    </div>
+    <div class="cmdk-list" id="cmdk-list" role="listbox"></div>`;
+  document.body.appendChild(dlg);
+
+  const browseItems = items.filter((it) => !it.searchOnly);
+  let filtered = browseItems.slice();
+  let activeIdx = 0;
+  const inp = $('#cmdk-input', dlg);
+  const listEl = $('#cmdk-list', dlg);
+
+  function closeCmdk() {
+    dlg.close();
+  }
+
+  function runItem(it) {
+    closeCmdk();
+    if (it && typeof it.run === 'function') it.run();
+  }
+
+  function renderCmdk() {
+    if (!filtered.length) {
+      listEl.innerHTML = '<div class="cmdk-empty">No matching commands.</div>';
+      inp.removeAttribute('aria-activedescendant');
       return;
     }
+    if (activeIdx < 0) activeIdx = 0;
+    if (activeIdx >= filtered.length) activeIdx = filtered.length - 1;
+
+    let lastGroup = '';
+    const html = [];
+    filtered.forEach((it, idx) => {
+      if (it.group && it.group !== lastGroup) {
+        lastGroup = it.group;
+        html.push(`<div class="cmdk-group">${esc(it.group)}</div>`);
+      }
+      const isAct = idx === activeIdx;
+      const kbd = it.shortcut ? `<kbd class="kbd-hint">${esc(fmtKey(it.shortcut))}</kbd>` : '';
+      const sub = it.subtitle ? `<span class="cmdk-sub">${esc(it.subtitle)}</span>` : '';
+      html.push(`<button type="button" id="cmdk-opt-${idx}" role="option" aria-selected="${isAct ? 'true' : 'false'}" class="cmdk-row${isAct ? ' is-active' : ''}" data-cmdk-i="${idx}">
+        ${icon(it.icon || 'term')}
+        <span class="cmdk-text"><span class="cmdk-label">${esc(it.label)}</span>${sub}</span>
+        ${kbd}
+      </button>`);
+    });
+    listEl.innerHTML = html.join('');
+    inp.setAttribute('aria-activedescendant', `cmdk-opt-${activeIdx}`);
+    const actEl = $(`#cmdk-opt-${activeIdx}`, listEl);
+    if (actEl && actEl.scrollIntoView) actEl.scrollIntoView({ block: 'nearest' });
+
+    $$('[data-cmdk-i]', listEl).forEach((btn) => {
+      btn.onclick = () => runItem(filtered[+btn.dataset.cmdkI]);
+    });
+  }
+
+  inp.oninput = () => {
+    filtered = inp.value.trim() ? (tUtil ? tUtil.filterCommandItems(items, inp.value) : items) : browseItems.slice();
+    activeIdx = 0;
+    renderCmdk();
+  };
+
+  dlg.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filtered.length) activeIdx = (activeIdx + 1) % filtered.length;
+      renderCmdk();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filtered.length) activeIdx = (activeIdx - 1 + filtered.length) % filtered.length;
+      renderCmdk();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (filtered[activeIdx]) runItem(filtered[activeIdx]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeCmdk();
+    }
+  });
+
+  dlg.addEventListener('click', (e) => {
+    if (e.target === dlg || e.target.closest('[data-close]')) closeCmdk();
+  });
+
+  dlg.addEventListener('close', () => {
+    dlg.remove();
+    updateSheetOpen();
+    if (originEl && originEl.focus) {
+      try { originEl.focus(); } catch {}
+    }
+  });
+
+  dlg.showModal();
+  updateSheetOpen();
+  renderCmdk();
+  inp.focus();
+}
+
+window.addEventListener('keydown', (e) => {
+  const tUtil = window.TerminalUtil || (typeof TerminalUtil !== 'undefined' ? TerminalUtil : null);
+  const mod = e.ctrlKey || e.metaKey;
+  const key = (e.key || '').toLowerCase();
+  const typing = tUtil ? tUtil.isTypingInField(e.target) : false;
+
+  if (e.ctrlKey && !e.metaKey && e.target && e.target.closest && e.target.closest('.xterm')) return;
+
+  if (mod && !e.shiftKey && key === 'k') {
+    e.preventDefault();
+    openCommandMenu();
+    return;
+  }
+
+  const tv = state.termViewer && state.termViewer.dlg && state.termViewer.dlg.open ? state.termViewer : null;
+  if (tv) {
+    if (e.ctrlKey && !e.metaKey && !e.shiftKey && key === 'l') {
+      e.preventDefault();
+      tv.clearActive();
+      return;
+    }
+    if (mod && e.shiftKey && key === 'f') {
+      e.preventDefault();
+      tv.openFavorites();
+      return;
+    }
+  }
+
+  if (typing) return;
+
+  if (mod && !e.shiftKey && key === 'b') {
     e.preventDefault();
     toggleSidebar();
+    return;
+  }
+  if (mod && e.shiftKey && key === 't') {
+    e.preventDefault();
+    openTerminals();
+    return;
+  }
+  if (mod && e.shiftKey && key === 'm') {
+    e.preventDefault();
+    openSubagentsMap();
+    return;
+  }
+
+  const sv = state.subagentsViewer && state.subagentsViewer.dlg && state.subagentsViewer.dlg.open ? state.subagentsViewer : null;
+  if (sv && !mod && !e.altKey) {
+    if (e.key === '1') { e.preventDefault(); sv.setMode('map'); }
+    else if (e.key === '2') { e.preventDefault(); sv.setMode('tree'); }
+    else if (key === 'f') { e.preventDefault(); sv.fit(); }
+    else if (e.key === '+' || e.key === '=') { e.preventDefault(); sv.zoomIn(); }
+    else if (e.key === '-') { e.preventDefault(); sv.zoomOut(); }
   }
 });
 
 window.addEventListener('online', () => {
   const b = $('#offline-banner');
   if (b) b.hidden = true;
-  refreshList();
-  if (cur && (cur.live || (cur.chat && cur.chat.running))) cur.recover();
+  lastRevalidate = 0;
+  revalidateVisible();
 });
 window.addEventListener('offline', () => {
   const b = $('#offline-banner');

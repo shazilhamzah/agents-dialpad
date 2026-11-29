@@ -14,7 +14,7 @@ import time
 import uuid
 
 from .keepawake import KeepAwake
-from .proc import kill_tree
+from .proc import kill_group, kill_tree
 from .alerts import AlertState, check_alerts
 from .providers import PROVIDERS
 from pathlib import Path
@@ -37,6 +37,13 @@ class Run:
         self.pending: dict[str, asyncio.Future] = {}
         self.decided: set[str] = set()
         self.action_tokens: dict[str, str] = {}
+        # Set by the provider while the agent is idle between turns but kept alive by background tasks:
+        # inject(text) -> bool delivers a follow-up message to that same live process.
+        self.inject = None
+        self.add_dirs: tuple[str, ...] = ()
+        self.spec: tuple = ()  # (provider, mode, model) the agent process was started with
+        self.handle = None     # the RunHandle the provider writes through, while this is its current reply
+        self.stopped_waiting = False  # Stop came while the agent waited on background tasks
 
     async def wait_decision(self, req_id: str, timeout: float) -> tuple[bool, str]:
         loop = asyncio.get_running_loop()
@@ -75,23 +82,55 @@ class Run:
 
     def kill(self) -> None:
         self.action_tokens.clear()
+        if self.inject is not None:
+            self.stopped_waiting = True
         self.stopped = True
         for req_id, fut in list(self.pending.items()):
             self.decided.add(req_id)
             if not fut.done():
                 fut.set_result((False, "stopped"))
         self.pending.clear()
+        self.kill_procs()
+
+    def kill_procs(self) -> None:
+        """Kill the agent and anything it started, without marking the reply as stopped by the user."""
         proc = self.proc
-        if not proc or proc.returncode is not None:
+        if not proc:
             return
-        kill_tree(proc.pid)
+        if proc.returncode is None:
+            kill_tree(proc.pid)
+        else:
+            # The agent already exited, but a background job it started can still hold the output pipe open.
+            kill_group(proc.pid)
+
+
+class RunHandle:
+    """The provider's view of the reply it is producing.
+
+    A follow-up message sent while the agent waits on background tasks goes into the same live process, but it
+    starts a new reply (a new Run). The handle then points at that new Run, so the agent's later output,
+    approvals and Stop all land there, while the provider keeps reading the same process."""
+
+    __slots__ = ("run",)
+
+    def __init__(self, run: Run) -> None:
+        object.__setattr__(self, "run", run)
+
+    def switch(self, run: Run) -> None:
+        object.__setattr__(self, "run", run)
+
+    def __getattr__(self, name):
+        return getattr(self.run, name)
+
+    def __setattr__(self, name, value) -> None:
+        setattr(self.run, name, value)
 
 
 def _compact(events: list[dict]) -> list[dict]:
     """Merge consecutive text deltas so saved chats stay small."""
     out: list[dict] = []
     for ev in events:
-        if ev["type"] in ("ping",):
+        if ev["type"] in ("ping", "background"):
             continue
         if ev["type"] == "text" and out and out[-1]["type"] == "text":
             out[-1] = {"type": "text", "text": out[-1]["text"] + ev["text"]}
@@ -127,6 +166,8 @@ class RunManager:
         self.get_limits = get_limits
         self.notify = notify
         self.runs: dict[str, Run] = {}  # latest run per chat
+        self.done_grace = 10.0  # seconds to wait for the agent to exit after its final event
+        self.stop_grace = 6.0   # seconds to wait for the agent to exit after Stop
         self.usage_path = store.dir.parent / "usage.json"  # last subscription usage, survives restarts
         self.usage_log = UsageLog(store.dir.parent / "usage-log.jsonl")
         self.alert_state = AlertState(store.dir.parent / "alerts.json")
@@ -143,9 +184,60 @@ class RunManager:
     def active_in_project(self, project: str) -> bool:
         return any(r.project == project for r in self.runs.values() if not r.done)
 
-    def start(self, chat: dict, text: str, attachments: list[Path] = ()) -> Run:
-        run = Run(chat["id"], project=chat.get("project", ""))
-        self.runs[chat["id"]] = run
+    async def _bounded(self, run: Run, events):
+        """Yield the provider's events, but never let a finished or stopped reply hang.
+
+        A provider reads the agent's output until the pipe closes. A background job the agent started (a dev
+        server, a watcher) inherits that pipe, so it can stay open long after the agent printed its final
+        result or was told to stop, and the chat would show "running" forever with a Stop button that does
+        nothing. Once the reply is done or stopped, wait a short grace period, then kill what is left and end.
+
+        A `done` only ends one turn: an agent that is still waiting on its own background tasks (`run.inject`
+        set) runs another turn when they finish, so the grace period does not count while it waits, and any
+        later output (a new turn) cancels it."""
+        agen = events.__aiter__()
+        linger_since: float | None = None
+        step: asyncio.Future | None = None
+        try:
+            while True:
+                step = asyncio.ensure_future(agen.__anext__())
+                while True:
+                    finished, _ = await asyncio.wait({step}, timeout=0.5)
+                    if finished:
+                        break
+                    if run.stopped and linger_since is None:
+                        linger_since = time.monotonic()
+                    elif not run.stopped and run.inject is not None:
+                        linger_since = None  # idle on purpose: waiting for its background tasks
+                    grace = self.stop_grace if run.stopped else self.done_grace
+                    if linger_since is not None and time.monotonic() - linger_since >= grace:
+                        step.cancel()
+                        try:
+                            await step
+                        except BaseException:  # noqa: BLE001 - the generator is being torn down
+                            pass
+                        run.kill_procs()
+                        return
+                try:
+                    ev = step.result()
+                except StopAsyncIteration:
+                    return
+                if ev.get("type") == "done":
+                    if linger_since is None:
+                        linger_since = time.monotonic()
+                elif not run.stopped and ev.get("type") not in ("ping", "usage", "background"):
+                    linger_since = None  # the agent started another turn
+                yield ev
+        finally:
+            if step is not None and not step.done():
+                step.cancel()
+            try:
+                await agen.aclose()
+            except BaseException:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _add_user_message(chat: dict, text: str, attachments) -> None:
         user_msg = {"role": "user", "text": text, "ts": time.time()}
         if attachments:
             user_msg["attachments"] = [p.name for p in attachments]
@@ -153,30 +245,115 @@ class RunManager:
         if chat["title"] == "New chat":
             chat["title"] = " ".join(text.split())[:48] or "New chat"
         chat["updated"] = time.time()
+
+    @staticmethod
+    def _prompt_text(text: str, attachments) -> str:
+        if not attachments:
+            return text
+        return text + "\n\nAttached files (read them from these paths):\n" + "\n".join(f"- {p}" for p in attachments)
+
+    @staticmethod
+    def _spec(chat: dict) -> tuple:
+        return (chat.get("provider"), chat.get("mode"), chat.get("model") or "")
+
+    def start(self, chat: dict, text: str, attachments: list[Path] = ()) -> Run:
+        run = Run(chat["id"], project=chat.get("project", ""))
+        self.runs[chat["id"]] = run
+        self._add_user_message(chat, text, attachments)
         self.store.save(chat)
         self.keep_awake.acquire()
-        prompt_text = text
-        if attachments:
-            prompt_text = (
-                text
-                + "\n\nAttached files (read them from these paths):\n"
-                + "\n".join(f"- {p}" for p in attachments)
-            )
         udir = uploads.upload_dir(chat["id"])
         add_dirs = [str(udir)] if (attachments or udir.exists()) else []
-        run.task = asyncio.create_task(self._drive(chat, run, prompt_text, add_dirs=add_dirs))
+        run.add_dirs = tuple(add_dirs)
+        run.spec = self._spec(chat)
+        run.task = asyncio.create_task(self._drive(chat, run, self._prompt_text(text, attachments), add_dirs=add_dirs))
         return run
+
+    async def follow_up(self, chat: dict, text: str, attachments: list[Path] = ()) -> Run | None:
+        """Send a message to an agent that finished its turn but is still alive, waiting on background tasks it
+        started. The message goes into that same process, so the tasks keep running and the agent still hears
+        when they finish. Returns the new reply, or None when the agent cannot take a message (it is mid-turn,
+        already exiting, or the chat's agent, mode or model changed since it started)."""
+        old = self.active(chat["id"])
+        if not old or old.inject is None or old.stopped:
+            return None
+        handle = getattr(old, "handle", None)
+        if handle is None or old.spec != self._spec(chat):
+            return None
+        if attachments:
+            udir = str(uploads.upload_dir(chat["id"]))
+            if udir not in old.add_dirs:
+                return None  # the live agent was not given the uploads folder
+        if not old.inject(self._prompt_text(text, attachments)):
+            return None
+        # No await between delivering the message and switching the handle, so every event of the new turn
+        # lands in the new reply.
+        new = Run(chat["id"], project=old.project)
+        new.proc, new.add_dirs, new.spec, new.handle = old.proc, old.add_dirs, old.spec, handle
+        handle.switch(new)
+        old.inject = None
+        old.handle = None
+        self.runs[chat["id"]] = new
+        session_id = chat.get("session_id")
+        fresh = self._persist(chat["id"], old, session_id)
+        if fresh is not None:
+            self._add_user_message(fresh, text, attachments)
+            self.store.save(fresh)
+        await old.finish()
+        self._log_usage(chat, old)
+        return new
+
+    def _persist(self, chat_id: str, run: Run, session_id: str | None) -> dict | None:
+        """Save a finished reply into its chat (re-read from disk, so edits made meanwhile are kept)."""
+        try:
+            fresh = self.store.get(chat_id)
+        except KeyError:
+            return None  # deleted while the reply was running: do not bring it back
+        fresh["messages"].append(
+            {"role": "assistant", "run_id": run.id, "events": _compact(run.events), "ts": time.time()}
+        )
+        if session_id:
+            fresh["session_id"] = session_id
+        fresh["updated"] = time.time()
+        self.store.save(fresh)
+        return fresh
+
+    def _log_usage(self, chat: dict, run: Run) -> None:
+        try:
+            dones = [e for e in run.events if e.get("type") == "done"]
+            done_ev = dones[-1] if dones else {}
+            entry = {
+                "ts": time.time(),
+                "provider": chat.get("provider", ""),
+                "model": chat.get("model", ""),
+                "chat_id": chat.get("id", ""),
+                "duration_ms": done_ev.get("duration_ms"),
+                "input_tokens": done_ev.get("input_tokens"),
+                "output_tokens": done_ev.get("output_tokens"),
+                "cost_usd": done_ev.get("cost_usd"),
+                "is_error": bool(done_ev.get("is_error", False)),
+            }
+            if run.stopped:
+                entry["stopped"] = True
+            self.usage_log.append(entry)
+        except Exception as e:
+            print(f"usage log failed: {type(e).__name__}: {e}")
 
     async def _drive(self, chat: dict, run: Run, text: str, add_dirs: list[str] = ()) -> None:
         provider = PROVIDERS[chat["provider"]]
-        cwd = self.projects[chat["project"]]
+        handle = RunHandle(run)
+        run.handle = handle
         try:
+            cwd = self.projects.get(chat["project"])
+            if not cwd or not Path(cwd).is_dir():
+                raise FileNotFoundError(f"Project folder for '{chat['project']}' is not available")
             # If full access was switched off in config.json, old "full" chats quietly drop to "can edit".
             effective = chat if (chat.get("mode") != "full" or self.allow_full()) else {**chat, "mode": "edit"}
-            async for ev in provider.stream(
-                effective, text, cwd, run, self.get_instructions(chat.get("project")),
+            async for ev in self._bounded(handle, provider.stream(
+                effective, text, cwd, handle, self.get_instructions(chat.get("project")),
                 add_dirs=add_dirs, approval_timeout=self.approval_timeout(),
-            ):
+            )):
+                run = handle.run  # a follow-up message may have started a new reply
                 if ev["type"] == "session" and ev.get("session_id"):
                     chat["session_id"] = ev["session_id"]
                 if ev["type"] == "usage" and ev.get("info"):
@@ -194,21 +371,14 @@ class RunManager:
                         print(f"on_event failed: {type(e).__name__}: {e}")
                 await run.emit(ev)
         except Exception as e:  # noqa: BLE001 - surface everything to the phone
-            await run.emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
+            await handle.run.emit({"type": "error", "message": f"{type(e).__name__}: {e}"})
         finally:
+            run = handle.run
+            run.inject = None
+            if run.stopped and (run.stopped_waiting or not any(e.get("type") == "done" for e in run.events)):
+                run.events.append({"type": "done", "is_error": False, "stopped": True})
             self.keep_awake.release()
-            try:
-                fresh = self.store.get(chat["id"])
-            except KeyError:
-                fresh = None  # deleted while the reply was running: do not bring it back
-            if fresh is not None:
-                fresh["messages"].append(
-                    {"role": "assistant", "run_id": run.id, "events": _compact(run.events), "ts": time.time()}
-                )
-                if chat.get("session_id"):
-                    fresh["session_id"] = chat["session_id"]
-                fresh["updated"] = time.time()
-                self.store.save(fresh)
+            self._persist(chat["id"], run, chat.get("session_id"))
             await run.finish()  # after persisting, so readers never miss the saved message
             if self.on_finish and not run.stopped:
                 try:
@@ -217,24 +387,7 @@ class RunManager:
                     print(f"on_finish failed: {type(e).__name__}: {e}")
             # Usage history and low-limit alerts run last: reading Antigravity's limits can take seconds,
             # and the phone must never wait for that before it sees the reply as done.
-            try:
-                done_ev = next((e for e in run.events if e.get("type") == "done"), {})
-                entry = {
-                    "ts": time.time(),
-                    "provider": chat.get("provider", ""),
-                    "model": chat.get("model", ""),
-                    "chat_id": chat.get("id", ""),
-                    "duration_ms": done_ev.get("duration_ms"),
-                    "input_tokens": done_ev.get("input_tokens"),
-                    "output_tokens": done_ev.get("output_tokens"),
-                    "cost_usd": done_ev.get("cost_usd"),
-                    "is_error": bool(done_ev.get("is_error", False)),
-                }
-                if run.stopped:
-                    entry["stopped"] = True
-                self.usage_log.append(entry)
-            except Exception as e:
-                print(f"usage log failed: {type(e).__name__}: {e}")
+            self._log_usage(chat, run)
             if self.limit_alert_percent > 0 and self.get_limits:
                 try:
                     limits_data = await self.get_limits()

@@ -18,6 +18,7 @@
   "push_contact": "mailto:you@example.com",
   "approval_timeout_seconds": 600,
   "allow_full_access": false,
+  "allow_open_folder": true,
   "codex_models": [],
   "codex_default_model": "",
   "disabled_agents": [],
@@ -28,6 +29,9 @@
   "file_upload": true,
   "file_upload_max_mb": 200,
   "cloud_controls": true,
+  "terminals": true,
+  "terminal_max_sessions": 8,
+  "terminal_shells": [],
   "schedules": [
     {
       "name": "Morning summary",

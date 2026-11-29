@@ -18,6 +18,7 @@ import time
 from typing import AsyncIterator
 
 from ._cmd import extra_args
+from ..proc import new_group_kwargs
 from ..approvals import approval_event
 
 MODES = {"readonly": "plan", "edit": "accept-edits", "ask": "default", "full": "accept-edits"}  # "full" also adds --dangerously-skip-permissions
@@ -34,7 +35,8 @@ def _exe() -> str | None:
 
 class _Parser:
     def __init__(self) -> None:
-        self.tools_seen: set[int] = set()
+        self.tools_seen: set[str] = set()
+        self.tools_done: set[str] = set()
         self.streamed_text = False
         self.notes: list[str] = []  # non-JSON lines the CLI printed (e.g. permission hints)
 
@@ -49,14 +51,46 @@ class _Parser:
             if kind == "agent_response" and su.get("text_delta"):
                 self.streamed_text = True
                 out.append({"type": "text", "text": su["text_delta"]})
-            elif kind == "tool":
-                sid = su.get("step_index")
+            elif kind == "subagent":
+                sid = str(su.get("step_index"))
+                tname = su.get("tool_name") or "invoke_subagent"
+                base_params = (su.get("tool_info") or {}).get("parameters") or {}
+                subs = (su.get("subagent_info") or {}).get("subagents") or []
+                items = subs if isinstance(subs, list) and subs else [None]
+                for idx, sa in enumerate(items):
+                    item_id = sid if len(items) == 1 else f"{sid}_{idx}"
+                    if item_id not in self.tools_seen:
+                        self.tools_seen.add(item_id)
+                        params = dict(base_params) if isinstance(base_params, dict) else {}
+                        if isinstance(sa, dict):
+                            if sa.get("type_name"):
+                                params.setdefault("TypeName", sa["type_name"])
+                            if sa.get("role"):
+                                params.setdefault("Role", sa["role"])
+                            if sa.get("initial_prompt"):
+                                params.setdefault("Prompt", sa["initial_prompt"])
+                            if sa.get("model"):
+                                params.setdefault("Model", sa["model"])
+                            if sa.get("name"):
+                                params.setdefault("name", sa["name"])
+                        out.append({"type": "tool_use", "id": item_id, "name": tname, "input": params})
+                    if state not in ("ACTIVE", None) and item_id not in self.tools_done:
+                        self.tools_done.add(item_id)
+                        res_text = ""
+                        if isinstance(sa, dict):
+                            meta = {k: sa[k] for k in ("conversation_id", "role", "type_name", "log_uri") if sa.get(k)}
+                            if meta:
+                                res_text = json.dumps(meta)
+                        out.append({"type": "tool_result", "id": item_id, "text": res_text, "is_error": state != "DONE"})
+            elif kind == "tool" or (su.get("tool_name") and kind not in ("agent_response", "user_input", "system_message")):
+                sid = str(su.get("step_index"))
                 if sid not in self.tools_seen:
                     self.tools_seen.add(sid)
                     params = (su.get("tool_info") or {}).get("parameters") or {}
-                    out.append({"type": "tool_use", "id": str(sid), "name": su.get("tool_name"), "input": params})
-                if state not in ("ACTIVE", None):
-                    out.append({"type": "tool_result", "id": str(sid), "text": "", "is_error": state != "DONE"})
+                    out.append({"type": "tool_use", "id": sid, "name": su.get("tool_name"), "input": params})
+                if state not in ("ACTIVE", None) and sid not in self.tools_done:
+                    self.tools_done.add(sid)
+                    out.append({"type": "tool_result", "id": sid, "text": "", "is_error": state != "DONE"})
         elif ev == "result":
             r = o.get("result") or {}
             has_response = bool(self.streamed_text or r.get("response"))
@@ -205,6 +239,7 @@ class AntigravityProvider:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=1 << 25,
+            **new_group_kwargs(),
         )
         run.proc = proc
         stderr = bytearray()
@@ -275,6 +310,7 @@ class AntigravityProvider:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=1 << 25,
+            **new_group_kwargs(),
         )
         run.proc = proc
         stderr = bytearray()
